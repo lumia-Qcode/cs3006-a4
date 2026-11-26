@@ -74,11 +74,24 @@
 <p><b>First run.</b> Run 1's kernel is only about 0.05 ms slower than runs 2–3. The CUDA 13 toolkit compiles native sm_75 code, so the driver has no PTX to translate, and the CUDA context already exists by then because the <code>cudaMalloc</code> calls run before the timer. What remains of the one-time cost is module loading at the first launch, and it is small here. The end-to-end times vary by about ±5% between runs. That noise comes from pageable host-memory copies on a shared virtual machine, not from the GPU.</p>
 
 <h3>Question 1 — GPU SAXPY vs. sequential CPU SAXPY</h3>
-<div class="placeholder"><b>To fill in from your own Assignment 2 (CS149 asst1, program 5) results.</b> Machine used for A2: <i>[your A2 CPU, e.g. "Intel Core i7-xxxx, 8 cores"]</i>; serial SAXPY time at N = 20 M: <i>[__ ms]</i>; ISPC (tasks) time: <i>[__ ms]</i>. Those numbers came from the CPU I declared in A2, not from the Colab host CPU above, so the comparison spans two different machines.</div>
-<p>To give a same-machine comparison as well, I also timed a plain <code>-O3</code> C++ SAXPY loop on this Colab host CPU at N = 100 M (<code>experiments/cpu_saxpy.cpp</code>): <b>99.6 ms</b>, or 12.1 GB/s. Against that:</p>
+<p><b>Two different machines.</b> My CPU SAXPY numbers come from Assignment 2 (CS149 asst1, program 5). That ran on the machine I declared then, not on the Colab host CPU above:</p>
 <ul>
-<li>The <b>kernel alone</b> (4.70 ms) is about <b>21×</b> faster than the CPU loop. Both are memory-bound (2 FLOPs per 12 bytes), so this ratio is roughly the ratio of GDDR6 bandwidth to the VM's share of host DRAM bandwidth.</li>
-<li><b>End to end</b> (about 280 ms), the GPU version is <b>about <b>2.8× slower</b> than</b> the CPU loop. Moving 1.2 GB over PCIe costs far more than the arithmetic. SAXPY alone is not worth offloading unless the data already lives on the GPU.</li>
+<li><b>CPU:</b> Intel Core i5-1245U (12th Gen, 2 P-cores with Hyper-Threading + 8 E-cores, 12 logical CPUs).</li>
+<li><b>Environment:</b> an Ubuntu VirtualBox VM on a Windows laptop.</li>
+<li><b>Memory:</b> 16 GB DDR4-3200, single-channel, 25.6 GB/s theoretical peak.</li>
+</ul>
+<p>In A2, program 5 used N = 20 M. The best of 5 runs took <b>15.332 ms with ISPC without tasks</b> (reported as 19.438 GB/s) and 23.085 ms with ISPC tasks, so tasks made SAXPY slower. Asst1 reports a different N and counts 4·N·4 bytes, not 3·N·4. So I compare time per element, and bandwidth with both normalised to the 12 bytes that are actually read and written per element:</p>
+<table>
+<tr><th>Version</th><th>Machine</th><th class="num">N</th><th class="num">Time (ms)</th><th class="num">ns / element</th><th class="num">GiB/s (12 B/elem)</th><th class="num">GPU kernel is …</th></tr>
+<tr><td>ISPC, no tasks (A2 best)</td><td>i5-1245U VM</td><td class="num">20 M</td><td class="num">15.332</td><td class="num">0.767</td><td class="num">14.6</td><td class="num">16× faster</td></tr>
+<tr><td>ISPC, with tasks (A2)</td><td>i5-1245U VM</td><td class="num">20 M</td><td class="num">23.085</td><td class="num">1.154</td><td class="num">9.7</td><td class="num">25× faster</td></tr>
+<tr><td>Plain <code>-O3</code> loop (this assignment)</td><td>Colab Xeon host</td><td class="num">100 M</td><td class="num">99.6</td><td class="num">0.996</td><td class="num">11.2</td><td class="num">21× faster</td></tr>
+<tr><td><b>CUDA kernel only</b></td><td>Tesla T4</td><td class="num">100 M</td><td class="num">4.70</td><td class="num">0.047</td><td class="num">237.8</td><td class="num">—</td></tr>
+<tr><td><b>CUDA end to end</b> (with copies)</td><td>Tesla T4 + PCIe</td><td class="num">100 M</td><td class="num">≈ 280</td><td class="num">2.80</td><td class="num">4.0</td><td class="num">—</td></tr>
+</table>
+<ul>
+<li>The <b>kernel alone</b> is about <b>16× faster per element</b> than my best A2 CPU version. SAXPY is memory-bound on both machines (2 FLOPs per 12 bytes), so the ratio tracks memory bandwidth. In A2 I measured about 61% of my single-channel DDR4's 25.6 GB/s (14.6 GiB/s × 1.0737 ≈ 15.7 GB/s). Here the kernel reaches about 80% of the T4's 320 GB/s GDDR6 peak. The roughly 12× gap between those two peaks accounts for most of the speed-up. The same comparison against a plain loop on the Colab host gives 21×.</li>
+<li><b>End to end</b>, the GPU version is about <b>3.7× slower per element</b> than my A2 ISPC version (2.80 vs 0.767 ns per element), and about 2.8× slower than the Colab host loop. Copying 1.2 GB over PCIe from pageable memory costs far more than the arithmetic. SAXPY alone is not worth offloading unless the data already lives on the GPU.</li>
 </ul>
 
 <h3>Question 2 — The two timers vs. the hardware</h3>
