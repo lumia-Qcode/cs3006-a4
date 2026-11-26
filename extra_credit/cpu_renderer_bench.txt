@@ -1,0 +1,12 @@
+scene         serial ref ms  parallel CPU ms   speedup    check
+------------ -------------- ---------------- --------- --------
+rgb                  11.346            3.686     3.08x     pass
+rgby                  6.705            5.139     1.30x     pass
+rand10k             442.703           99.194     4.46x     pass
+rand100k           4822.412          624.290     7.72x     pass
+biglittle          7343.057          871.625     8.42x     pass
+littlebig          7322.531          846.006     8.66x     pass
+pattern              11.320            5.524     2.05x     pass
+snowsingle          368.886          226.701     1.63x     pass
+rand1M             3863.739          583.702     6.62x     pass
+micro2M             191.032          169.603     1.13x     pass
