@@ -1,0 +1,24 @@
+========= COMPUTE-SANITIZER
+---------------------------------------------------------
+Found 1 CUDA devices
+Device 0: Tesla T4
+   SMs:        40
+   Global mem: 14913 MB
+   CUDA Cap:   7.5
+---------------------------------------------------------
+Array size: 1000003
+Student GPU time: 14.028 ms
+Scan outputs are correct!
+========= ERROR SUMMARY: 0 errors
+========= COMPUTE-SANITIZER
+---------------------------------------------------------
+Found 1 CUDA devices
+Device 0: Tesla T4
+   SMs:        40
+   Global mem: 14913 MB
+   CUDA Cap:   7.5
+---------------------------------------------------------
+Array size: 1000003
+Student GPU time: 24.389 ms
+Find_repeats outputs are correct!
+========= ERROR SUMMARY: 0 errors
