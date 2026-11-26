@@ -1,0 +1,17 @@
+# Extra credit: scan_fast.cu vs Thrust (Tesla T4, best of 3 internal runs)
+n=1000000  fast: Student GPU time: 0.110 ms   thrust: Thrust GPU time: 0.252 ms   baseline(scan.cu): Student GPU time: 0.359 ms
+n=10000000  fast: Student GPU time: 0.498 ms   thrust: Thrust GPU time: 0.635 ms   baseline(scan.cu): Student GPU time: 7.883 ms
+n=20000000  fast: Student GPU time: 0.958 ms   thrust: Thrust GPU time: 1.042 ms   baseline(scan.cu): Student GPU time: 17.213 ms
+n=40000000  fast: Student GPU time: 1.908 ms   thrust: Thrust GPU time: 2.417 ms   baseline(scan.cu): Student GPU time: 31.358 ms
+
+# checker with scan_fast.cu
+-------------------------------------------------------------------------
+| Element Count   | Ref Time        | Student Time    | Score           |
+-------------------------------------------------------------------------
+| 1000000         | 0.649           | 0.098           | 1.25            |
+| 10000000        | 9.018           | 0.533           | 1.25            |
+| 20000000        | 17.418          | 0.97            | 1.25            |
+| 40000000        | 34.606          | 1.875           | 1.25            |
+-------------------------------------------------------------------------
+|                                   | Total score:    | 5.0/5.0         |
+-------------------------------------------------------------------------
