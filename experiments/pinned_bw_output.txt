@@ -1,0 +1,5 @@
+transfer size: 400.0 MB
+pageable H2D: 4.68 GB/s
+pageable D2H: 4.68 GB/s
+pinned   H2D: 12.31 GB/s
+pinned   D2H: 13.10 GB/s

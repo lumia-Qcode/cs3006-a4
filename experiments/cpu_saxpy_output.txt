@@ -1,0 +1,4 @@
+run 0: 99.812 ms
+run 1: 101.665 ms
+run 2: 99.558 ms
+CPU SAXPY best: 99.558 ms  [12.05 GB/s decimal]
