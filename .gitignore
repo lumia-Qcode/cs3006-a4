@@ -6,3 +6,5 @@ saxpy/cudaSaxpy
 scan/cudaScan
 render/render
 __pycache__/
+extra_cpu_renderer/cpuRender
+extra_cpu_renderer/snow.par
