@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CS3006 Assignment 4 Write-up</title>
+<style>
+  @page { size: A4; margin: 16mm 15mm 16mm 15mm; }
+  :root { --ink:#1b1f24; --muted:#59636e; --rule:#d0d7de; --head:#0b3d66; --code:#f5f7f9; }
+  body { font-family: "Segoe UI", Calibri, Arial, sans-serif; color: var(--ink); background:#fff;
+         font-size: 10.2pt; line-height: 1.42; margin: 0; }
+  h1 { font-size: 17pt; margin: 0 0 2px; color: var(--head); }
+  h2 { font-size: 13pt; color: var(--head); border-bottom: 1.5px solid var(--head); padding-bottom: 2px;
+       margin: 16px 0 6px; break-after: avoid; }
+  h3 { font-size: 11pt; margin: 11px 0 4px; break-after: avoid; }
+  p { margin: 4px 0 6px; }
+  .idblock { border: 1px solid var(--rule); border-radius: 6px; padding: 7px 10px; margin: 6px 0 10px; background:#fafbfc; }
+  .idblock b { display:inline-block; min-width: 105px; }
+  table { border-collapse: collapse; width: 100%; margin: 5px 0 8px; font-size: 9.2pt; break-inside: avoid; }
+  th, td { border: 1px solid var(--rule); padding: 3px 6px; text-align: left; vertical-align: top; }
+  th { background: #eef2f6; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  pre, code { font-family: Consolas, "Cascadia Mono", monospace; }
+  code { background: var(--code); padding: 0 3px; border-radius: 3px; font-size: 9pt; }
+  pre { background: var(--code); border: 1px solid var(--rule); border-radius: 5px; padding: 6px 8px;
+        font-size: 8.3pt; line-height: 1.3; white-space: pre; overflow: hidden; break-inside: avoid; margin: 5px 0 8px; }
+  ul, ol { margin: 3px 0 6px 18px; padding: 0; }
+  li { margin: 1px 0; }
+  .muted { color: var(--muted); }
+  .note { border-left: 3px solid var(--head); background: #f3f7fb; padding: 5px 9px; margin: 6px 0; }
+  .fig { text-align: center; margin: 6px 0 10px; break-inside: avoid; }
+  .fig img { max-width: 100%; border: 1px solid var(--rule); }
+  .fig .cap { font-size: 8.8pt; color: var(--muted); margin-top: 2px; }
+  .row { display: flex; gap: 8px; justify-content: center; }
+  .row .fig img { height: 150px; }
+  .placeholder { background: #fff4cc; border: 1px dashed #c69500; padding: 6px 9px; }
+  .pb { break-before: page; }
+</style>
+</head>
+<body>
+
+<h1>CS3006 Assignment 4 — A Simple CUDA Renderer</h1>
+<div class="muted">FAST-NUCES adaptation of Stanford CS149 Assignment 3 · Fall 2026</div>
+<div class="idblock">
+  <div><b>Name</b> Lumia Noman Qureshi</div>
+  <div><b>Roll number</b> 23L-0785</div>
+  <div><b>Section</b> BSCS-7A</div>
+</div>
+<p>All numbers below were measured on the machine declared in Section&nbsp;1. The checker outputs, the SAXPY output, the correctness sweep and the sanitizer logs were all captured back to back in one Colab session by <code>final_capture.sh</code>. The raw files are at the repository root.</p>
+
+<h2>1. Machine Declaration</h2>
+<table>
+<tr><th style="width:30%">Field</th><th>Value</th></tr>
+<tr><td>Platform</td><td>Google Colab, free tier, default (latest) runtime, T4 GPU accelerator</td></tr>
+<tr><td>GPU model</td><td>Tesla T4</td></tr>
+<tr><td>Compute capability</td><td>7.5</td></tr>
+<tr><td>SMs, GPU memory</td><td>40 SMs, 14913 MB (from the programs' <code>Found 1 CUDA devices</code> banner); 15360 MiB total per <code>nvidia-smi</code></td></tr>
+<tr><td>Driver version; "CUDA Version"</td><td>580.82.07; CUDA Version 13.0</td></tr>
+<tr><td>nvcc version</td><td>Cuda compilation tools, release 13.0, V13.0.88 (so the code is built natively for sm_75)</td></tr>
+<tr><td>OS and glibc</td><td>Ubuntu 24.04.4 LTS, glibc 2.39</td></tr>
+<tr><td>Host CPU, vCPUs, RAM</td><td>Intel Xeon CPU @ 2.00 GHz (Skylake-SP, AVX-512), 2 vCPUs (1 core × 2 threads), 13.3 GB RAM (<code>MemTotal 13286932 kB</code>)</td></tr>
+<tr><td>Build flags</td><td>Makefile defaults for every timed run. <code>NVCCFLAGS="-O3 -m64 -lineinfo"</code> was used only for the sanitizer builds (Section 5), followed by a normal rebuild. The Makefiles are unmodified.</td></tr>
+<tr><td>Environment check</td><td>Passed (<code>envcheck.txt</code>). Every library was found, <code>Scan outputs are correct!</code> was printed, and <code>Correctness check passed</code> was printed. The CUDA 12 runtime for the references came from the <code>nvidia-cuda-runtime-cu12</code> pip package, as in the addendum's set-up cell.</td></tr>
+</table>
+<p class="note"><b>Build note.</b> On this Colab image <code>LD_LIBRARY_PATH</code> contains <code>/usr/lib64-nvidia</code>. That directory has a <code>libGLdispatch.so.0</code> without the symbol <code>_glapi_tls_Current</code>, so linking <code>render</code> against <code>-lGL</code> fails with <i>undefined reference to `_glapi_tls_Current'</i>, even for the unmodified starter code. I build with that one directory removed from <code>LD_LIBRARY_PATH</code>, for the <code>make</code> command only (see <code>final_capture.sh</code>). The Makefiles and compiler flags are unchanged, and programs run with the normal library path.</p>
+
+<h2>2. Part 1: SAXPY</h2>
+<p><code>saxpy.cu</code> allocates three device arrays, copies <code>x</code> and <code>y</code> host→device, launches one thread per element (N = 100 M, 512 threads per block, 195,313 blocks), synchronises, and copies <code>result</code> back. Every CUDA call is wrapped in an error-checking macro. The program counts 3 × 4 × N = 1.2 × 10⁹ bytes. I added a second timer around only the kernel launch and <code>cudaDeviceSynchronize()</code>.</p>
+<table>
+<tr><th>Run</th><th class="num">End-to-end (ms)</th><th class="num">End-to-end "GB/s" (GiB/s)</th><th class="num">Kernel only (ms)</th><th class="num">Kernel "GB/s" (GiB/s)</th></tr>
+<tr><td>1</td><td class="num">264.690</td><td class="num">4.222</td><td class="num">4.723</td><td class="num">236.603</td></tr>
+<tr><td>2</td><td class="num">295.082</td><td class="num">3.787</td><td class="num">4.672</td><td class="num">239.198</td></tr>
+<tr><td>3</td><td class="num">280.411</td><td class="num">3.986</td><td class="num">4.703</td><td class="num">237.611</td></tr>
+</table>
+<p><b>First run.</b> Run 1's kernel is only about 0.05 ms slower than runs 2–3. The CUDA 13 toolkit compiles native sm_75 code, so the driver has no PTX to translate, and the CUDA context already exists by then because the <code>cudaMalloc</code> calls run before the timer. What remains of the one-time cost is module loading at the first launch, and it is small here. The end-to-end times vary by about ±5% between runs. That noise comes from pageable host-memory copies on a shared virtual machine, not from the GPU.</p>
+
+<h3>Question 1 — GPU SAXPY vs. sequential CPU SAXPY</h3>
+<div class="placeholder"><b>To fill in from your own Assignment 2 (CS149 asst1, program 5) results.</b> Machine used for A2: <i>[your A2 CPU, e.g. "Intel Core i7-xxxx, 8 cores"]</i>; serial SAXPY time at N = 20 M: <i>[__ ms]</i>; ISPC (tasks) time: <i>[__ ms]</i>. Those numbers came from the CPU I declared in A2, not from the Colab host CPU above, so the comparison spans two different machines.</div>
+<p>To give a same-machine comparison as well, I also timed a plain <code>-O3</code> C++ SAXPY loop on this Colab host CPU at N = 100 M (<code>experiments/cpu_saxpy.cpp</code>): <b>99.6 ms</b>, or 12.1 GB/s. Against that:</p>
+<ul>
+<li>The <b>kernel alone</b> (4.70 ms) is about <b>21×</b> faster than the CPU loop. Both are memory-bound (2 FLOPs per 12 bytes), so this ratio is roughly the ratio of GDDR6 bandwidth to the VM's share of host DRAM bandwidth.</li>
+<li><b>End to end</b> (about 280 ms), the GPU version is <b>about <b>2.8× slower</b> than</b> the CPU loop. Moving 1.2 GB over PCIe costs far more than the arithmetic. SAXPY alone is not worth offloading unless the data already lives on the GPU.</li>
+</ul>
+
+<h3>Question 2 — The two timers vs. the hardware</h3>
+<p><b>Units.</b> <code>GBPerSec()</code> divides by 1024³, so the program's "GB/s" is GiB/s. I convert by multiplying by 2³⁰/10⁹ = 1.0737.</p>
+<p><b>GPU memory bandwidth.</b> 256-bit bus × 10 Gb/s per pin = 2560 Gb/s, and 2560 / 8 = <b>320 GB/s</b>. NVIDIA's datasheet says 300 GB/s. I use 320 GB/s as the peak.</p>
+<p><b>PCIe.</b> The T4 sits on Gen3 ×16. 8 GT/s × 128/130 = 7.877 Gb/s per lane; × 16 = 126.0 Gb/s, and 126.0 / 8 = <b>15.75 GB/s per direction</b>. The datasheet's 32 GB/s counts both directions together.</p>
+<table>
+<tr><th>Timer</th><th class="num">Measured (GiB/s)</th><th class="num">× 1.0737 (GB/s)</th><th class="num">Ceiling</th><th class="num">Fraction</th><th class="num">Lower-bound time at the ceiling</th></tr>
+<tr><td>Kernel only (runs 1–3 mean)</td><td class="num">237.8</td><td class="num">255.3</td><td class="num">320 GB/s DRAM</td><td class="num">80%</td><td class="num">1.2 GB / 320 GB/s = 3.75 ms (measured 4.70)</td></tr>
+<tr><td>End to end (runs 1–3 mean)</td><td class="num">4.00</td><td class="num">4.29</td><td class="num">15.75 GB/s PCIe</td><td class="num">27%</td><td class="num">1.2 GB / 15.75 GB/s = 76.2 ms (measured 280)</td></tr>
+</table>
+<p>The two timers differ by about <b>60×</b> because each is bounded by a different link. The kernel streams 1.2 GB through GDDR6. Reaching 80% of the 320 GB/s peak (85% of the 300 GB/s datasheet figure) is about what a pure streaming kernel achieves, given DRAM refresh, read/write turnaround and the grid's tail. The end-to-end timer is dominated by the three PCIe copies. The kernel's 4.7 ms is under 2% of it.</p>
+<p>The end-to-end bandwidth reaches only about 27% of 15.75 GB/s. The starter code allocates the host arrays with <code>new[]</code>, so they are <b>pageable</b>. For pageable memory the driver first <code>memcpy</code>s each chunk into an internal pinned staging buffer, then DMAs it to the device, so every byte crosses host DRAM twice before it reaches PCIe. On a 2-vCPU virtual machine that staging copy is slow. To confirm this, I measured the same copy sizes with pinned memory (<code>cudaMallocHost</code>, <code>experiments/pinned_bw.cu</code>): <b>12.31 GB/s H→D and 13.10 GB/s D→H</b>, against 4.68 / 4.68 GB/s pageable. Pinned transfers come close to the 15.75 GB/s link limit. So both measured values are roughly consistent with the hardware: the kernel is close to the DRAM limit, and the end-to-end number sits well below the PCIe limit for a known reason, the pageable staging copy. Stanford's 5.3 GB/s figure describes their AWS machine; these are my own measurements.</p>
+
+<h2>3. Part 2: Scan and <code>find_repeats</code></h2>
+<h3>exclusive_scan — work-efficient Blelloch scan in global memory</h3>
+<p><code>cudaScan</code> allocates <code>rounded = nextPow2(N)</code> ints. <code>exclusive_scan</code> works in place on <code>result</code>:</p>
+<ol>
+<li><code>cudaMemset</code> zeroes the padding <code>[N, rounded)</code>, so the extra elements add nothing.</li>
+<li><b>Upsweep</b>: a host loop over <code>two_d = 1, 2, 4, …, rounded/2</code>. Each iteration launches <code>upsweep_kernel</code> with exactly <code>numThreads = rounded / (2·two_d)</code> threads, one per iteration of the inner <code>parallel_for</code>, in blocks of 256. Thread <code>k</code> uses <code>i = k·2·two_d</code> and does <code>x[i+2·two_d−1] += x[i+two_d−1]</code>. The first launch has rounded/2 threads. The <b>last upsweep launch has 1 thread in 1 block</b>; that count is computed on the host by <code>int numThreads = rounded / (2 * two_d);</code> inside the upsweep loop of <code>exclusive_scan</code>.</li>
+<li><code>cudaMemset</code> sets <code>x[rounded−1] = 0</code>. For N = 1 neither loop runs, and this alone produces <code>result[0] = 0</code>.</li>
+<li><b>Downsweep</b>: <code>two_d = rounded/2 … 1</code>. Each launch of <code>downsweep_kernel</code> uses the same <code>rounded/(2·two_d)</code> threads and does the swap-and-add.</li>
+</ol>
+<p>No thread is launched only to fail a modulo test. Kernel boundaries are the only synchronisation between levels. A scan therefore costs <b>2·log₂(rounded) kernel launches + 2 memsets</b>: 40 launches at 1 M elements (2²⁰), 48 at 10 M, 50 at 20 M, and 52 at 40 M.</p>
+<h3>find_repeats — flags → scan → scatter</h3>
+<ol>
+<li><code>flag_repeats_kernel</code>, <code>rounded</code> threads: <code>flag[i] = (i &lt; length−1 &amp;&amp; A[i] == A[i+1])</code>. The guard <code>i &lt; length−1</code> is evaluated before <code>A[i+1]</code> is read, so the last element and the padding never read past the end of the input. The padding gets flag 0.</li>
+<li><code>exclusive_scan</code> of the flag array, in place: <code>pos[i]</code> is the number of repeats before <code>i</code>, which is exactly <code>i</code>'s output slot.</li>
+<li>The count is <code>pos[length−1]</code>, read back with a one-int <code>cudaMemcpy</code>. The last element's flag is always 0, so no extra term is needed.</li>
+<li><code>scatter_repeats_kernel</code>, <code>length</code> threads: if <code>A[i] == A[i+1]</code> (recomputed, because the flags were overwritten by the scan), write <code>out[pos[i]] = i</code>. Slots are distinct and increasing, so the output is sorted and needs no atomics.</li>
+</ol>
+<p>Total: 2 + 2·log₂(rounded) launches. The scratch flag buffer is allocated with <code>cudaMalloc</code> inside <code>find_repeats</code> and freed at the end.</p>
+<div class="row">
+<pre>Scan Score Table (checker_scan.txt)
+| Element Count | Ref Time | Student Time | Score |
+| 1000000       | 0.512    | 0.318        | 1.25  |
+| 10000000      | 8.882    | 7.901        | 1.25  |
+| 20000000      | 17.729   | 15.586       | 1.25  |
+| 40000000      | 34.739   | 31.357       | 1.25  |
+|                    Total score: 5.0/5.0        |</pre>
+<pre>Find_repeats Score Table (checker_find_repeats.txt)
+| Element Count | Ref Time | Student Time | Score |
+| 1000000       | 0.951    | 0.508        | 1.25  |
+| 10000000      | 11.89    | 8.878        | 1.25  |
+| 20000000      | 22.34    | 17.858       | 1.25  |
+| 40000000      | 42.636   | 35.497       | 1.25  |
+|                    Total score: 5.0/5.0        |</pre>
+</div>
+<p>Both run at about 0.6–0.9× the reference's time at every size. The 1 M case gains the most, because 40 small launches are cheap there. At 10–40 M the deep levels dominate: the bottom levels are strided, so their global-memory accesses are not coalesced, which caps the speed-up near 1.1–1.25×. Section 6 describes a faster hierarchical scan written for the extra credit.</p>
+
+<h2>4. Part 3: The Circle Renderer</h2>
+<h3>4.1 Score table (item 2)</h3>
+<p>Machine: the Colab Tesla T4 of Section 1. From <code>checker_render.txt</code>:</p>
+<pre>| Scene Name | Ref Time (T_ref) | Your Time (T) | T/T_ref | Score |
+| rgb        |   0.2851         |   0.2825      |  0.99   |   9   |
+| rand10k    |   3.1013         |   1.1147      |  0.36   |   9   |
+| rand100k   |  36.4458         |  16.5765      |  0.45   |   9   |
+| pattern    |   0.4213         |   0.2909      |  0.69   |   9   |
+| snowsingle |  30.2978         |   1.1013      |  0.036  |   9   |
+| biglittle  |  15.3549         |  12.0598      |  0.79   |   9   |
+| rand1M     | 229.6664         |  12.1896      |  0.053  |   9   |
+| micro2M    | 436.5628         |   5.2847      |  0.012  |   9   |
+|                                   Total score:   72/72         |</pre>
+<p class="muted">(The T/T_ref column is computed by me from the checker's numbers.)</p>
+
+<h3>4.2 Decomposition across blocks and threads (item 3)</h3>
+<ul>
+<li><b>A block owns a 16×16-pixel tile.</b> The grid is <code>ceil(W/16) × ceil(H/16)</code> blocks of 16×16 = 256 threads. Edge tiles are clamped with <code>min(tile0+16, width)</code>, so any image size works, including sizes that are not multiples of 16. Threads whose pixel lies outside the image still take part in loading and in every <code>__syncthreads()</code>; they only skip shading and the final write.</li>
+<li><b>A thread owns one pixel.</b> It reads the cleared pixel into a <code>float4</code> register once, blends every contributing circle into that register, and writes it back once at the end.</li>
+<li><b>Which circles a block looks at.</b> For scenes with at least 2048 circles, a <b>binning pre-pass</b> runs inside <code>render()</code> before shading:
+  <ol>
+  <li><code>kernelBinCount</code>, 1 thread per circle: counts the tiles covered by the circle's conservative, image-clipped bounding box.</li>
+  <li><code>cub::DeviceScan::ExclusiveSum</code> turns the counts into offsets. <code>offset[N]</code> is the total number P of (tile, circle) pairs, and it is copied back to the host.</li>
+  <li><code>kernelBinWrite</code>, 1 thread per circle: writes its <code>(tileId, circleIdx)</code> pairs into its own slots <code>[offset[i], offset[i+1])</code>. The pair array is therefore in circle-major order.</li>
+  <li><code>cub::DeviceRadixSort::SortPairs</code> by tile key, with <code>end_bit = ⌈log₂ numTiles⌉</code>. LSD radix sort is <b>stable</b>, so each tile's circles stay in ascending index order.</li>
+  <li><code>kernelTileRanges</code>, 1 thread per pair: writes <code>tileStart[t]</code> and <code>tileEnd[t]</code> where the key changes.</li>
+  </ol>
+  Smaller scenes (rgb, rgby, pattern, hypnosis, fireworks) skip the pre-pass, and every block scans all circles.</li>
+<li><b>Per-block loop.</b> Each block walks its circle list in batches of 256, one list entry per thread:
+  <ol>
+  <li>The thread loads its circle and tests it against the exact tile box (<code>circleInBoxConservative</code>, then <code>circleInBox</code>, with a slightly padded radius so the test can only over-include).</li>
+  <li>The passing entries are compacted, in order, into shared memory using a warp-ballot exclusive scan: <code>__ballot_sync</code> + <code>__popc</code> gives the rank inside the warp, and the 8 per-warp counts give each warp's offset.</li>
+  <li>Every thread then walks the compacted list front to back and shades its pixel.</li>
+  </ol></li>
+</ul>
+
+<h3>4.3 Where synchronisation happens (item 4)</h3>
+<p>The shading kernel synchronises only with <code>__syncthreads()</code>, three times per batch of 256 circles:</p>
+<ol>
+<li>after each warp's lane 0 writes its count to <code>sWarpCount[8]</code>, so that every thread can sum the counts;</li>
+<li>after the compacted list <code>sCircle</code>/<code>sColor</code> is written, so no one shades from a half-written list (this barrier also ensures everyone has finished reading <code>sWarpCount</code>);</li>
+<li>after shading, so the next batch cannot overwrite <code>sCircle</code>/<code>sColor</code> while a slower warp is still reading them.</li>
+</ol>
+<p>Deleting barrier 2 would let threads shade with stale or partially written circles. Deleting barrier 3 would let a fast warp overwrite the list another warp is still reading. The binning kernels need no barriers: kernel boundaries order them. There are <b>no atomics and no locks</b>, and each claim has a reason:</p>
+<ul>
+<li>In <code>kernelBinCount</code> and <code>kernelBinWrite</code>, every thread writes only its own disjoint slots.</li>
+<li>In <code>kernelTileRanges</code>, each tile boundary occurs at exactly one position of the sorted array, so exactly one thread writes it.</li>
+<li>In shading, each pixel has exactly one owner thread, so its read-modify-write cannot race; that is the <b>atomicity</b> argument.</li>
+</ul>
+<p><b>Order</b> follows from the same chain: the offsets are a prefix sum over circle index, the sort is stable, the ballot compaction keeps lane order, and batches and the inner loop both run front to back. So at every pixel, circle 7 is blended before circle 8.</p>
+
+<h3>4.4 Reducing communication (item 5)</h3>
+<ul>
+<li><b>Binning</b> removes the dominant traffic. Before it, every one of the 4096 tiles read and tested every circle: 4096 × 2 M reads for micro2M. Now each tile reads only the circles whose bounding box touches it. That cut micro2M from 514 ms to 5.3 ms and rand1M from 260 ms to 12.2 ms.</li>
+<li><b>Shared-memory staging.</b> Each circle in a batch is read from global memory once per block (position, radius, and colour or snow alpha), not once per pixel, so 256 threads share one load.</li>
+<li><b>Register accumulation.</b> A pixel's colour stays in registers for the whole frame: one global read and one global write per pixel per frame, against a read-modify-write per covering circle in the starter code.</li>
+<li><b>Cheaper synchronisation.</b> The warp-ballot compaction needs 1 barrier where <code>sharedMemExclusiveScan</code> needs about 10, and it frees 4 KB of shared memory (about 7 KB per block now), which allows higher occupancy.</li>
+<li><b>No allocation in the timed region.</b> All buffers, including the 16 M-pair binning arrays and the CUB temporary storage, are allocated in <code>setup()</code>. They grow lazily only if a frame needs more.</li>
+<li><b>Snow shading.</b> The per-circle maximum alpha is computed once at compaction rather than per pixel, and the snow/non-snow branch is a template parameter, so it is not tested in the inner loop.</li>
+</ul>
+
+<h3>4.5 How I arrived at this design (item 6)</h3>
+<ol>
+<li><b>The starter code</b> uses one thread per circle and updates pixels in global memory. It breaks atomicity, because two circles' threads race on a pixel's read-modify-write, and it breaks order. I did not try to patch it.</li>
+<li><b>Tile per block, pixel per thread, every block scanning every circle</b>, with <code>sharedMemExclusiveScan</code> compaction. It was correct at every size, and I committed and tagged it <code>correct-baseline</code>. Its checker run scored 72/72 (<code>experiments/checker_render_baseline.txt</code>), but three scenes were close to the 1.2× limit: snowsingle 29.6 vs 24.9 ms (1.19×), micro2M 514 vs 441 ms (1.17×) and rand1M 260 vs 230 ms (1.13×). Normal run-to-run noise could have cost points. Its full sweep also passed (<code>experiments/correctness_sweep_baseline.txt</code>).</li>
+<li><b>Adding global binning</b> (CUB scan + stable radix sort) for every scene with at least 1024 circles. micro2M dropped to 6.0 ms, rand1M to 12.7 ms and snowsingle to 0.94 ms. But pattern, which has 1217 circles, regressed to 0.60 vs 0.48 ms (1.26×, 8/9), because the pre-pass's fixed cost of several launches and a device-to-host copy of P outweighed what it saved (<code>experiments/checker_render_binned_v1.txt</code>). <b>Abandoned</b> for small scenes: the threshold is now 2048 circles.</li>
+<li><b>With pattern back on the unbinned path</b>, it was still about 1.17× the reference. Most of the remaining cost was synchronisation inside <code>sharedMemExclusiveScan</code>. <b>Replacing it with the warp-ballot compaction</b> brought pattern to 0.29 ms (0.69×) and also sped up every binned scene.</li>
+</ol>
+<p>I measured with <code>python3 checker.py</code>, and for single scenes with <code>./render -r cuda -b 0:4 &lt;scene&gt; -s 1024</code> run alternately with <code>render_ref_x86</code>.</p>
+
+<h3>4.6 Which scenes were hardest, and why</h3>
+<ul>
+<li><b>biglittle</b> is now the scene closest to the reference (0.79×). It has a few very large circles that each cover hundreds of tiles, mixed with many small ones. Binning cannot remove the work of shading a pixel with every large circle that covers it, and the tiles under the big circles have far longer lists than the rest. The time is dominated by per-pixel shading and by that imbalance between blocks, not by culling.</li>
+<li><b>rgb</b> (0.99×) has only 3 circles. Its time is mostly fixed cost: clearing a 4 MB image, the launches, and one 1024² pass. Both renderers sit near that floor, so there is little left to gain.</li>
+<li><b>rand100k</b> (0.45×) has medium-sized circles with high overlap. The lists are long, so shading arithmetic dominates once binning is done.</li>
+<li><b>Before binning</b>, the hardest scenes were <b>snowsingle, micro2M and rand1M</b>. Their cost grew with tiles × circles, because every block streamed millions of circles through the box test. That is exactly the cost binning removes.</li>
+</ul>
+
+<h2>5. Correctness Beyond the Checker</h2>
+<p><b>Correctness sweep</b> (<code>correctness_sweep.txt</code>, from <code>bash sweep.sh</code> run against the final code). The last line:</p>
+<pre>Cases where the reference passes and yours fails: 0</pre>
+<p>All 204 cases passed for my programs: scan and find_repeats at 9 sizes × 2 inputs, and the renderer on 14 scenes × 4 sizes (256/512/768/1024) × 3 seeds. The reference also passed every case.</p>
+<p>Beyond the sweep, I also ran <code>-c</code> at a size that is <i>not</i> a multiple of 256 or of 16 (1000×1000) for all 12 scenes, to exercise the clamped edge tiles. Every run passed.</p>
+<p><b>compute-sanitizer</b> (<code>-lineinfo</code> builds, rebuilt normally before any timing):</p>
+<table>
+<tr><th>Log</th><th>Tool and run</th><th>Summary</th></tr>
+<tr><td><code>sanitizer_scan.txt</code></td><td>memcheck, <code>cudaScan -m scan -n 1000003</code></td><td>ERROR SUMMARY: 0 errors</td></tr><tr><td><code>sanitizer_scan.txt</code></td><td>memcheck, <code>cudaScan -m find_repeats -n 1000003</code></td><td>ERROR SUMMARY: 0 errors</td></tr><tr><td><code>sanitizer_render.txt</code></td><td>memcheck, <code>render -c -s 256 rand10k</code> (binned path)</td><td>ERROR SUMMARY: 0 errors</td></tr><tr><td><code>sanitizer_render.txt</code></td><td>memcheck, <code>render -c -s 256 biglittle</code> (binned path)</td><td>ERROR SUMMARY: 0 errors</td></tr><tr><td><code>sanitizer_render.txt</code></td><td>racecheck, <code>render -r cuda -s 256 rand10k</code></td><td>RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)</td></tr>
+</table>
+<p>Both logs are clean.</p>
+<p>These logs are evidence, not proof. racecheck examines only shared memory, and memcheck does not look for races. The global-memory argument rests on ownership (Section 4.3): each pixel is read and written by one thread, and every binning output slot by one thread.</p>
+
+<h3>The bug that cost me the most</h3>
+<p>The most expensive problem was the renderer failing to link at all on Colab. The build stopped with <i>libGL.so: undefined reference to `_glapi_tls_Current'</i>. I first assumed my <code>cudaRenderer.cu</code> was at fault and spent time looking for a bad declaration. Then I noticed the error named <code>libGL.so</code>, a system library, not one of my object files. <code>ldd /usr/lib/x86_64-linux-gnu/libGL.so.1</code> showed that its dependency <code>libGLdispatch.so.0</code> was being resolved from <code>/usr/lib64-nvidia</code>, a directory Colab puts on <code>LD_LIBRARY_PATH</code>, instead of from the system's GLVND package. NVIDIA's copy does not export that symbol. The fix was to drop that one directory from <code>LD_LIBRARY_PATH</code> for the <code>make</code> step only. The Makefile stays unmodified, and the starter code shows the same failure. The second most expensive problem was a performance bug: my first binned renderer made <code>pattern</code> lose a point (Section 4.5, item 3). That cost me two experiments to understand, and the fix is commit <code>9ac2bc2</code>.</p>
+
+<h2>6. Extra Credit (not part of CS3006 grading)</h2>
+<p>Addendum §11 keeps the maximum at 100. I report these three items for completeness.</p>
+<p><b>1. Scan competitive with Thrust</b> (<code>scan/scan_fast.cu</code>; the Makefile does not build it, so <code>scan.cu</code> above is what the graded checker uses). It is a hierarchical scan:</p>
+<ul>
+<li>Each 256-thread block scans a 1024-element tile: <code>int4</code> loads, a per-thread scan in registers, a warp scan with <code>__shfl_up_sync</code>, then a scan of the 8 warp totals.</li>
+<li><code>reduce_tiles_kernel</code> writes each tile's total. The scan recurses on those totals, then a second pass re-scans each tile with its offset added.</li>
+<li>At 40 M elements that is 5 launches, against 52 for <code>scan.cu</code>, and no padding memset.</li>
+</ul>
+<p>From <code>extra_credit/scan_vs_thrust.txt</code>:</p>
+<table>
+<tr><th class="num">N</th><th class="num">scan_fast.cu (ms)</th><th class="num">Thrust (ms)</th><th class="num">scan.cu (ms)</th></tr>
+<tr><td class="num">1 M</td><td class="num">0.110</td><td class="num">0.252</td><td class="num">0.359</td></tr>
+<tr><td class="num">10 M</td><td class="num">0.498</td><td class="num">0.635</td><td class="num">7.883</td></tr>
+<tr><td class="num">20 M</td><td class="num">0.958</td><td class="num">1.042</td><td class="num">17.213</td></tr>
+<tr><td class="num">40 M</td><td class="num">1.908</td><td class="num">2.417</td><td class="num">31.358</td></tr>
+</table>
+<p>Its own checker run scored 5/5 (1.875 ms vs a 34.6 ms reference at 40 M), and it passed scan and find_repeats at every size from 1 to 40 M (one-off sizes 4097 and 2097153, all-ones and random). Run-to-run, Thrust measured between 1.85 and 2.42 ms at 40 M. The fast scan is at parity with Thrust there and faster at the smaller sizes.</p>
+<p><b>2. A renderer much faster than required.</b> The final renderer (Section 4) takes 1.2% of the reference time on micro2M, 3.6% on snowsingle, 5.3% on rand1M, 36% on rand10k and 45% on rand100k.</p>
+<p><b>3. Parallel CPU-only renderer</b> (<code>extra_cpu_renderer/</code>, its own Makefile; the course Makefiles are untouched). It uses:</p>
+<ul>
+<li>OpenMP over 32×32 tiles with dynamic scheduling, one tile per thread at a time, so there are no atomics;</li>
+<li>a parallel count / prefix-sum / scatter binning step that keeps circle order within each tile;</li>
+<li>AVX2 shading of 8 pixels per instruction on a private tile buffer for the normal scenes, and a scalar path that reproduces <code>shadePixel</code> for the snow scenes.</li>
+</ul>
+<p><code>-c</code> compares against <code>RefRenderer</code> with the checker's rule. Measured on the 2-vCPU Colab host at 1024², best of 3 (<code>extra_credit/cpu_renderer_bench.txt</code>):</p>
+<table>
+<tr><th>Scene</th><th class="num">Serial ref (ms/frame)</th><th class="num">Parallel CPU (ms/frame)</th><th class="num">CPU speed-up</th><th class="num">My GPU (ms/frame)</th><th class="num">GPU vs parallel CPU</th></tr>
+<tr><td>rgb</td><td class="num">11.3</td><td class="num">3.69</td><td class="num">3.1×</td><td class="num">0.28</td><td class="num">13×</td></tr>
+<tr><td>rand10k</td><td class="num">442.7</td><td class="num">99.2</td><td class="num">4.5×</td><td class="num">1.11</td><td class="num">89×</td></tr>
+<tr><td>rand100k</td><td class="num">4822.4</td><td class="num">624.3</td><td class="num">7.7×</td><td class="num">16.6</td><td class="num">38×</td></tr>
+<tr><td>pattern</td><td class="num">11.3</td><td class="num">5.52</td><td class="num">2.0×</td><td class="num">0.29</td><td class="num">19×</td></tr>
+<tr><td>snowsingle</td><td class="num">368.9</td><td class="num">226.7</td><td class="num">1.6×</td><td class="num">1.10</td><td class="num">206×</td></tr>
+<tr><td>biglittle</td><td class="num">7343.1</td><td class="num">871.6</td><td class="num">8.4×</td><td class="num">12.1</td><td class="num">72×</td></tr>
+<tr><td>littlebig</td><td class="num">7322.5</td><td class="num">846.0</td><td class="num">8.7×</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><td>rand1M</td><td class="num">3863.7</td><td class="num">583.7</td><td class="num">6.6×</td><td class="num">12.2</td><td class="num">48×</td></tr>
+<tr><td>micro2M</td><td class="num">191.0</td><td class="num">169.6</td><td class="num">1.1×</td><td class="num">5.28</td><td class="num">32×</td></tr>
+</table>
+<p>The parallel CPU renderer reaches up to 8.7× over the serial reference on 2 vCPUs, which are one physical core with Hyper-Threading. Most of that gain comes from AVX2: one core can shade 8 pixels per instruction, while the second hardware thread adds little to arithmetic-heavy code. The gains are largest on scenes with large overlapping circles (biglittle, littlebig, rand100k), where the vectorised blend loop dominates. They are smallest on snowsingle, whose snow path stays scalar because of the per-pixel <code>exp</code> and the colour-ramp lookup, and on micro2M, which is dominated by streaming 2 M circles through advance and binning. That part is memory-bound, and two threads of one core cannot speed it up. The GPU is 13–206× faster than the parallel CPU version. It has 40 SMs and 320 GB/s of DRAM bandwidth, against one core with a share of the VM's memory bandwidth, and it hides latency with thousands of resident threads. The design differs between the two for the same reason. The CPU version uses large tiles and deep per-tile work, so it has few tasks and keeps each tile cache-resident. The GPU version uses small 16×16 tiles, so there are thousands of blocks and enough parallelism to fill the device.</p>
+
+<h2>7. AI Disclosure</h2>
+<div class="placeholder">[To be written by the student.]</div>
+
+<h2>Appendix — Evidence</h2>
+<p class="muted">Screenshots of the Colab notebook's cell outputs, taken in the same session as the captures. The rendered images come from my CUDA renderer.</p>
+<div class="fig"><img src="figs/envcheck.png" style="width:78%"><div class="cap">Figure A1. <code>envcheck.txt</code>: Ubuntu 24.04, glibc 2.39, Tesla T4, CUDA 13.0 driver; both reference smoke tests pass.</div></div>
+<div class="fig"><img src="figs/saxpy.png" style="width:66%"><div class="cap">Figure A2. <code>saxpy_output.txt</code>: three runs, end-to-end and kernel-only timers.</div></div>
+<div class="fig"><img src="figs/checker_scan.png" style="width:66%"><div class="cap">Figure A3. Scan and find_repeats checker tables (5.0/5.0 each).</div></div>
+<div class="fig"><img src="figs/checker_render.png" style="width:66%"><div class="cap">Figure A4. Render checker table (72/72).</div></div>
+<div class="fig"><img src="figs/sweep_sanitizer.png" style="width:66%"><div class="cap">Figure A5. End of <code>correctness_sweep.txt</code> and the summary line of each compute-sanitizer run.</div></div>
+<div class="fig"><img src="figs/renders.png" style="width:80%"><div class="cap">Figure A6. Frame 0 of six scenes rendered by my CUDA renderer at 512×512.</div></div>
+<div class="fig"><img src="figs/gitlog.png" style="width:78%"><div class="cap">Figure A7. Commit history before the final commit, with the <code>correct-baseline</code> tag; the remote has no token. The <code>submission</code> tag goes on the final commit, which contains this PDF; see <code>gitlog.txt</code>.</div></div>
+
+</body>
+</html>
