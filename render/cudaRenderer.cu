@@ -14,6 +14,17 @@
 #include "sceneLoader.h"
 #include "util.h"
 
+#include <stdlib.h>
+
+// error-check wrapper for CUDA API calls
+#define cudaCheckError(ans) { cudaAssert((ans), __FILE__, __LINE__); }
+inline void cudaAssert(cudaError_t code, const char* file, int line) {
+    if (code != cudaSuccess) {
+        fprintf(stderr, "CUDA error: %s at %s:%d\n", cudaGetErrorString(code), file, line);
+        exit(code);
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////
 // Putting all the cuda kernels here
 ///////////////////////////////////////////////////////////////////////////////////////
@@ -312,121 +323,183 @@ __global__ void kernelAdvanceSnowflake() {
     *((float3*)velocityPtr) = velocity;
 }
 
-// shadePixel -- (CUDA device code)
+// ---------------------------------------------------------------------------
+// Tiled renderer (Part 3)
 //
-// given a pixel and a circle, determines the contribution to the
-// pixel from the circle.  Update of the image is done in this
-// function.  Called by kernelRenderCircles()
-__device__ __inline__ void
-shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
+// Work decomposition:
+//   * One thread block owns one TILE_DIM x TILE_DIM (16x16) tile of pixels.
+//   * One thread owns exactly one pixel of that tile.
+//
+// Ordering: circles are processed in batches of BLOCKSIZE (256) in ascending
+//   index order. Within a batch, the exclusive scan compacts the circles that
+//   overlap the tile into a dense list *without reordering them* (the slot of
+//   circle i is the number of overlapping circles with smaller index). Each
+//   thread then walks that list front to back, so every pixel receives its
+//   updates in exactly the original circle order.
+//
+// Atomicity: no atomics are needed because a pixel is owned by exactly one
+//   thread in the whole grid; nobody else ever reads or writes it. The pixel's
+//   color lives in a register for the whole frame and is written back once.
+// ---------------------------------------------------------------------------
 
-    float diffX = p.x - pixelCenter.x;
-    float diffY = p.y - pixelCenter.y;
-    float pixelDist = diffX * diffX + diffY * diffY;
+#define TILE_DIM 16
+#define BLOCKSIZE (TILE_DIM * TILE_DIM)   // 256 threads == 256 circles per batch
+#define SCAN_BLOCK_DIM BLOCKSIZE          // required by exclusiveScan.cu_inl
 
-    float rad = cuConstRendererParams.radius[circleIndex];;
-    float maxDist = rad * rad;
+typedef unsigned int uint;                // used by exclusiveScan.cu_inl
+#include "exclusiveScan.cu_inl"
+#include "circleBoxTest.cu_inl"
 
-    // circle does not contribute to the image
-    if (pixelDist > maxDist)
-        return;
+// kernelRenderPixels -- (CUDA device code)
+//
+// SNOW selects the snowflake shading path at compile time so the scene test
+// is not evaluated in the inner loop.
+template <bool SNOW>
+__global__ void kernelRenderPixels() {
 
-    float3 rgb;
-    float alpha;
+    // Shared memory (~11 KB per block):
+    //   sFlag    : 1 if circle (batchStart + t) may overlap this tile, else 0
+    //   sPos     : exclusive scan of sFlag = slot in the compacted list
+    //   sScratch : scratch space needed by sharedMemExclusiveScan (2*N)
+    //   sCircle  : compacted overlapping circles, in order: (x, y, z, radius)
+    //   sColor   : per compacted circle: rgb (normal scenes), or
+    //              (maxAlpha, -, -) for the snowflake scenes
+    __shared__ uint   sFlag[BLOCKSIZE];
+    __shared__ uint   sPos[BLOCKSIZE];
+    __shared__ uint   sScratch[2 * BLOCKSIZE];
+    __shared__ float4 sCircle[BLOCKSIZE];
+    __shared__ float3 sColor[BLOCKSIZE];
 
-    // there is a non-zero contribution.  Now compute the shading value
+    // linear index must be y-major so that 32 consecutive indices form a warp
+    // (required by the warp-level part of the scan)
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
 
-    // suggestion: This conditional is in the inner loop.  Although it
-    // will evaluate the same for all threads, there is overhead in
-    // setting up the lane masks etc to implement the conditional.  It
-    // would be wise to perform this logic outside of the loop next in
-    // kernelRenderCircles.  (If feeling good about yourself, you
-    // could use some specialized template magic).
-    if (cuConstRendererParams.sceneName == SNOWFLAKES || cuConstRendererParams.sceneName == SNOWFLAKES_SINGLE_FRAME) {
+    const int width  = cuConstRendererParams.imageWidth;
+    const int height = cuConstRendererParams.imageHeight;
+    const int numCircles = cuConstRendererParams.numCircles;
+    const float* position = cuConstRendererParams.position;
+    const float* radius   = cuConstRendererParams.radius;
+    const float* color    = cuConstRendererParams.color;
 
-        const float kCircleMaxAlpha = .5f;
-        const float falloffScale = 4.f;
+    // pixel range of this tile, clamped for images not divisible by 16
+    const int tileX0 = blockIdx.x * TILE_DIM;
+    const int tileY0 = blockIdx.y * TILE_DIM;
+    const int tileX1 = min(tileX0 + TILE_DIM, width);
+    const int tileY1 = min(tileY0 + TILE_DIM, height);
 
-        float normPixelDist = sqrt(pixelDist) / rad;
-        rgb = lookupColor(normPixelDist);
+    const int pixelX = tileX0 + threadIdx.x;
+    const int pixelY = tileY0 + threadIdx.y;
+    // NOTE: out-of-image threads must NOT return: they still take part in
+    // loading circles, the scan and every __syncthreads below.
+    const bool inImage = (pixelX < width) && (pixelY < height);
 
-        float maxAlpha = .6f + .4f * (1.f-p.z);
-        maxAlpha = kCircleMaxAlpha * fmaxf(fminf(maxAlpha, 1.f), 0.f); // kCircleMaxAlpha * clamped value
-        alpha = maxAlpha * exp(-1.f * falloffScale * normPixelDist * normPixelDist);
+    const float invWidth  = 1.f / width;
+    const float invHeight = 1.f / height;
 
-    } else {
-        // simple: each circle has an assigned color
-        int index3 = 3 * circleIndex;
-        rgb = *(float3*)&(cuConstRendererParams.color[index3]);
-        alpha = .5f;
+    // Pixel center in normalized coords, computed exactly like the reference.
+    const float2 pixelCenter = make_float2(invWidth  * (static_cast<float>(pixelX) + 0.5f),
+                                           invHeight * (static_cast<float>(pixelY) + 0.5f));
+
+    // Tile box in normalized coords. Using the pixel *edges* (x0 and x1)
+    // gives a box that contains every pixel center of the tile, so the
+    // culling test below can only over-include, never drop, a circle.
+    const float boxL = invWidth  * static_cast<float>(tileX0);
+    const float boxR = invWidth  * static_cast<float>(tileX1);
+    const float boxB = invHeight * static_cast<float>(tileY0);
+    const float boxT = invHeight * static_cast<float>(tileY1);
+
+    // the pixel's running color is kept in a register (image already cleared)
+    float4* imgPtr = NULL;
+    float4 pix = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (inImage) {
+        imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * width + pixelX)]);
+        pix = *imgPtr;
     }
 
-    float oneMinusAlpha = 1.f - alpha;
+    for (int batchStart = 0; batchStart < numCircles; batchStart += BLOCKSIZE) {
 
-    // BEGIN SHOULD-BE-ATOMIC REGION
-    // global memory read
-
-    float4 existingColor = *imagePtr;
-    float4 newColor;
-    newColor.x = alpha * rgb.x + oneMinusAlpha * existingColor.x;
-    newColor.y = alpha * rgb.y + oneMinusAlpha * existingColor.y;
-    newColor.z = alpha * rgb.z + oneMinusAlpha * existingColor.z;
-    newColor.w = alpha + existingColor.w;
-
-    // global memory write
-    *imagePtr = newColor;
-
-    // END SHOULD-BE-ATOMIC REGION
-}
-
-// kernelRenderCircles -- (CUDA device code)
-//
-// Each thread renders a circle.  Since there is no protection to
-// ensure order of update or mutual exclusion on the output image, the
-// resulting image will be incorrect.
-__global__ void kernelRenderCircles() {
-
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if (index >= cuConstRendererParams.numCircles)
-        return;
-
-    int index3 = 3 * index;
-
-    // read position and radius
-    float3 p = *(float3*)(&cuConstRendererParams.position[index3]);
-    float  rad = cuConstRendererParams.radius[index];
-
-    // compute the bounding box of the circle. The bound is in integer
-    // screen coordinates, so it's clamped to the edges of the screen.
-    short imageWidth = cuConstRendererParams.imageWidth;
-    short imageHeight = cuConstRendererParams.imageHeight;
-    short minX = static_cast<short>(imageWidth * (p.x - rad));
-    short maxX = static_cast<short>(imageWidth * (p.x + rad)) + 1;
-    short minY = static_cast<short>(imageHeight * (p.y - rad));
-    short maxY = static_cast<short>(imageHeight * (p.y + rad)) + 1;
-
-    // a bunch of clamps.  Is there a CUDA built-in for this?
-    short screenMinX = (minX > 0) ? ((minX < imageWidth) ? minX : imageWidth) : 0;
-    short screenMaxX = (maxX > 0) ? ((maxX < imageWidth) ? maxX : imageWidth) : 0;
-    short screenMinY = (minY > 0) ? ((minY < imageHeight) ? minY : imageHeight) : 0;
-    short screenMaxY = (maxY > 0) ? ((maxY < imageHeight) ? maxY : imageHeight) : 0;
-
-    float invWidth = 1.f / imageWidth;
-    float invHeight = 1.f / imageHeight;
-
-    // for all pixels in the bonding box
-    for (int pixelY=screenMinY; pixelY<screenMaxY; pixelY++) {
-        float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * imageWidth + screenMinX)]);
-        for (int pixelX=screenMinX; pixelX<screenMaxX; pixelX++) {
-            float2 pixelCenterNorm = make_float2(invWidth * (static_cast<float>(pixelX) + 0.5f),
-                                                 invHeight * (static_cast<float>(pixelY) + 0.5f));
-            shadePixel(index, pixelCenterNorm, p, imgPtr);
-            imgPtr++;
+        // ---- 1. each thread tests one circle of the batch against the tile
+        const int ci = batchStart + tid;
+        uint flag = 0;
+        float3 p = make_float3(0.f, 0.f, 0.f);
+        float rad = 0.f;
+        if (ci < numCircles) {
+            p = *(const float3*)(&position[3 * ci]);
+            rad = radius[ci];
+            // slightly padded radius: guards against float rounding
+            // differences between this test and the per-pixel test
+            const float r = rad * 1.0001f + 1e-6f;
+            flag = (circleInBoxConservative(p.x, p.y, r, boxL, boxR, boxT, boxB) &&
+                    circleInBox(p.x, p.y, r, boxL, boxR, boxT, boxB)) ? 1u : 0u;
         }
-    }
-}
+        sFlag[tid] = flag;
+        // all flags of this batch visible before the scan reads them
+        __syncthreads();
 
+        // ---- 2. exclusive scan: sPos[t] = #overlapping circles before t
+        sharedMemExclusiveScan(tid, sFlag, sPos, sScratch, BLOCKSIZE);
+        // scan results (sPos) complete and visible to all threads
+        __syncthreads();
+
+        const uint count = sPos[BLOCKSIZE - 1] + sFlag[BLOCKSIZE - 1];
+
+        // ---- 3. order-preserving compaction into shared memory
+        if (flag) {
+            const uint slot = sPos[tid];
+            sCircle[slot] = make_float4(p.x, p.y, p.z, rad);
+            if (SNOW) {
+                const float kCircleMaxAlpha = .5f;
+                float maxAlpha = .6f + .4f * (1.f - p.z);
+                maxAlpha = kCircleMaxAlpha * fmaxf(fminf(maxAlpha, 1.f), 0.f);
+                sColor[slot] = make_float3(maxAlpha, 0.f, 0.f);
+            } else {
+                sColor[slot] = *(const float3*)(&color[3 * ci]);
+            }
+        }
+        // compacted list fully written before anyone shades with it
+        __syncthreads();
+
+        // ---- 4. shade own pixel with the compacted circles, in order
+        if (inImage) {
+            for (uint i = 0; i < count; i++) {
+                const float4 c = sCircle[i];
+                const float diffX = c.x - pixelCenter.x;
+                const float diffY = c.y - pixelCenter.y;
+                const float pixelDist = diffX * diffX + diffY * diffY;
+                const float crad = c.w;
+
+                // circle does not contribute to this pixel
+                if (pixelDist > crad * crad)
+                    continue;
+
+                float3 rgb;
+                float alpha;
+                if (SNOW) {
+                    const float falloffScale = 4.f;
+                    const float normPixelDist = sqrt(pixelDist) / crad;
+                    rgb = lookupColor(normPixelDist);
+                    alpha = sColor[i].x * exp(-1.f * falloffScale * normPixelDist * normPixelDist);
+                } else {
+                    rgb = sColor[i];
+                    alpha = .5f;
+                }
+
+                const float oneMinusAlpha = 1.f - alpha;
+                pix.x = alpha * rgb.x + oneMinusAlpha * pix.x;
+                pix.y = alpha * rgb.y + oneMinusAlpha * pix.y;
+                pix.z = alpha * rgb.z + oneMinusAlpha * pix.z;
+                pix.w = alpha + pix.w;
+            }
+        }
+        // everyone finished reading sCircle/sColor/sFlag/sPos before the
+        // next batch overwrites them
+        __syncthreads();
+    }
+
+    // single global write per pixel
+    if (inImage)
+        *imgPtr = pix;
+}
 ////////////////////////////////////////////////////////////////////////////////////////
 
 
@@ -520,11 +593,11 @@ CudaRenderer::setup() {
     // See the CUDA Programmer's Guide for descriptions of
     // cudaMalloc and cudaMemcpy
 
-    cudaMalloc(&cudaDevicePosition, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceVelocity, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceColor, sizeof(float) * 3 * numCircles);
-    cudaMalloc(&cudaDeviceRadius, sizeof(float) * numCircles);
-    cudaMalloc(&cudaDeviceImageData, sizeof(float) * 4 * image->width * image->height);
+    cudaCheckError(cudaMalloc(&cudaDevicePosition, sizeof(float) * 3 * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceVelocity, sizeof(float) * 3 * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceColor, sizeof(float) * 3 * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceRadius, sizeof(float) * numCircles));
+    cudaCheckError(cudaMalloc(&cudaDeviceImageData, sizeof(float) * 4 * image->width * image->height));
 
     cudaMemcpy(cudaDevicePosition, position, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
     cudaMemcpy(cudaDeviceVelocity, velocity, sizeof(float) * 3 * numCircles, cudaMemcpyHostToDevice);
@@ -636,10 +709,17 @@ CudaRenderer::advanceAnimation() {
 void
 CudaRenderer::render() {
 
-    // 256 threads per block is a healthy number
-    dim3 blockDim(256, 1);
-    dim3 gridDim((numCircles + blockDim.x - 1) / blockDim.x);
+    // one 16x16 thread block per 16x16 pixel tile, one thread per pixel
+    dim3 blockDim(TILE_DIM, TILE_DIM, 1);
+    dim3 gridDim(
+        (image->width  + TILE_DIM - 1) / TILE_DIM,
+        (image->height + TILE_DIM - 1) / TILE_DIM);
 
-    kernelRenderCircles<<<gridDim, blockDim>>>();
-    cudaDeviceSynchronize();
+    if (sceneName == SNOWFLAKES || sceneName == SNOWFLAKES_SINGLE_FRAME) {
+        kernelRenderPixels<true><<<gridDim, blockDim>>>();
+    } else {
+        kernelRenderPixels<false><<<gridDim, blockDim>>>();
+    }
+    cudaCheckError(cudaGetLastError());
+    cudaCheckError(cudaDeviceSynchronize());
 }
