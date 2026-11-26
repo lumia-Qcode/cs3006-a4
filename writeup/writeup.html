@@ -4,52 +4,41 @@
 <meta charset="utf-8">
 <title>CS3006 Assignment 4 Write-up</title>
 <style>
-  @page { size: A4; margin: 16mm 15mm 16mm 15mm; }
-  :root { --ink:#1b1f24; --muted:#59636e; --rule:#d0d7de; --head:#0b3d66; --code:#f5f7f9; }
-  body { font-family: "Segoe UI", Calibri, Arial, sans-serif; color: var(--ink); background:#fff;
-         font-size: 10.2pt; line-height: 1.42; margin: 0; }
-  h1 { font-size: 17pt; margin: 0 0 2px; color: var(--head); }
-  h2 { font-size: 13pt; color: var(--head); border-bottom: 1.5px solid var(--head); padding-bottom: 2px;
-       margin: 16px 0 6px; break-after: avoid; }
-  h3 { font-size: 11pt; margin: 11px 0 4px; break-after: avoid; }
-  p { margin: 4px 0 6px; }
-  .idblock { border: 1px solid var(--rule); border-radius: 6px; padding: 7px 10px; margin: 6px 0 10px; background:#fafbfc; }
-  .idblock b { display:inline-block; min-width: 105px; }
-  table { border-collapse: collapse; width: 100%; margin: 5px 0 8px; font-size: 9.2pt; break-inside: avoid; }
-  th, td { border: 1px solid var(--rule); padding: 3px 6px; text-align: left; vertical-align: top; }
-  th { background: #eef2f6; }
-  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
-  pre, code { font-family: Consolas, "Cascadia Mono", monospace; }
-  code { background: var(--code); padding: 0 3px; border-radius: 3px; font-size: 9pt; }
-  pre { background: var(--code); border: 1px solid var(--rule); border-radius: 5px; padding: 6px 8px;
-        font-size: 8.3pt; line-height: 1.3; white-space: pre; overflow: hidden; break-inside: avoid; margin: 5px 0 8px; }
-  ul, ol { margin: 3px 0 6px 18px; padding: 0; }
-  li { margin: 1px 0; }
-  .muted { color: var(--muted); }
-  .note { border-left: 3px solid var(--head); background: #f3f7fb; padding: 5px 9px; margin: 6px 0; }
-  .fig { text-align: center; margin: 6px 0 10px; break-inside: avoid; }
-  .fig img { max-width: 100%; border: 1px solid var(--rule); }
-  .fig .cap { font-size: 8.8pt; color: var(--muted); margin-top: 2px; }
-  .row { display: flex; gap: 8px; justify-content: center; }
-  .row .fig img { height: 150px; }
-  .placeholder { background: #fff4cc; border: 1px dashed #c69500; padding: 6px 9px; }
-  .pb { break-before: page; }
+  @page { size: A4; margin: 25mm 22mm 25mm 22mm; }
+  * { color: #000; background: transparent; font-family: "Times New Roman", Times, serif; }
+  body { font-size: 11.5pt; line-height: 1.45; margin: 0; }
+  h1 { font-size: 16pt; text-align: center; margin: 0 0 4px; }
+  .titleblock { text-align: center; margin: 0 0 18px; }
+  .titleblock div { margin: 2px 0; }
+  h2 { font-size: 13.5pt; margin: 18px 0 6px; break-after: avoid; }
+  h3 { font-size: 12pt; margin: 12px 0 4px; break-after: avoid; }
+  p { margin: 5px 0 8px; text-align: justify; }
+  code { font-size: inherit; }
+  table { border-collapse: collapse; margin: 6px 0 10px; font-size: 10.5pt; break-inside: avoid; }
+  th, td { border: none; padding: 2px 10px 2px 0; text-align: left; vertical-align: top; }
+  th { font-weight: bold; }
+  td.num, th.num { text-align: right; }
+  ul, ol { margin: 4px 0 8px 22px; padding: 0; }
+  li { margin: 2px 0; }
+  .fig { text-align: center; margin: 8px 0 12px; break-inside: avoid; }
+  .fig img { max-width: 75%; }
+  .fig .cap { font-size: 10.5pt; margin-top: 3px; }
 </style>
 </head>
 <body>
 
-<h1>CS3006 Assignment 4 — A Simple CUDA Renderer</h1>
-<div class="muted">FAST-NUCES adaptation of Stanford CS149 Assignment 3 · Fall 2026</div>
-<div class="idblock">
-  <div><b>Name</b> Lumia Noman Qureshi</div>
-  <div><b>Roll number</b> 23L-0785</div>
-  <div><b>Section</b> BSCS-7A</div>
+<h1>CS3006 Parallel and Distributed Computing<br>Assignment 4: A Simple CUDA Renderer</h1>
+<div class="titleblock">
+<div>Name: Lumia Noman Qureshi</div>
+<div>Roll Number: 23L-0785</div>
+<div>Section: BSCS-7A</div>
+<div>FAST-NUCES Lahore, Fall 2026</div>
 </div>
 <p>All numbers below were measured on the machine declared in Section&nbsp;1. The checker outputs, the SAXPY output, the correctness sweep and the sanitizer logs were all captured back to back in one Colab session by <code>final_capture.sh</code>. The raw files are at the repository root.</p>
 
 <h2>1. Machine Declaration</h2>
 <table>
-<tr><th style="width:30%">Field</th><th>Value</th></tr>
+<tr><th>Field</th><th>Value</th></tr>
 <tr><td>Platform</td><td>Google Colab, free tier, default (latest) runtime, T4 GPU accelerator</td></tr>
 <tr><td>GPU model</td><td>Tesla T4</td></tr>
 <tr><td>Compute capability</td><td>7.5</td></tr>
@@ -61,7 +50,7 @@
 <tr><td>Build flags</td><td>Makefile defaults for every timed run. <code>NVCCFLAGS="-O3 -m64 -lineinfo"</code> was used only for the sanitizer builds (Section 5), followed by a normal rebuild. The Makefiles are unmodified.</td></tr>
 <tr><td>Environment check</td><td>Passed (<code>envcheck.txt</code>). Every library was found, <code>Scan outputs are correct!</code> was printed, and <code>Correctness check passed</code> was printed. The CUDA 12 runtime for the references came from the <code>nvidia-cuda-runtime-cu12</code> pip package, as in the addendum's set-up cell.</td></tr>
 </table>
-<p class="note"><b>Build note.</b> On this Colab image <code>LD_LIBRARY_PATH</code> contains <code>/usr/lib64-nvidia</code>. That directory has a <code>libGLdispatch.so.0</code> without the symbol <code>_glapi_tls_Current</code>, so linking <code>render</code> against <code>-lGL</code> fails with <i>undefined reference to `_glapi_tls_Current'</i>, even for the unmodified starter code. I build with that one directory removed from <code>LD_LIBRARY_PATH</code>, for the <code>make</code> command only (see <code>final_capture.sh</code>). The Makefiles and compiler flags are unchanged, and programs run with the normal library path.</p>
+<p><b>Build note.</b> On this Colab image <code>LD_LIBRARY_PATH</code> contains <code>/usr/lib64-nvidia</code>. That directory has a <code>libGLdispatch.so.0</code> without the symbol <code>_glapi_tls_Current</code>, so linking <code>render</code> against <code>-lGL</code> fails with <i>undefined reference to `_glapi_tls_Current'</i>, even for the unmodified starter code. I build with that one directory removed from <code>LD_LIBRARY_PATH</code>, for the <code>make</code> command only (see <code>final_capture.sh</code>). The Makefiles and compiler flags are unchanged, and programs run with the normal library path.</p>
 
 <h2>2. Part 1: SAXPY</h2>
 <p><code>saxpy.cu</code> allocates three device arrays, copies <code>x</code> and <code>y</code> host→device, launches one thread per element (N = 100 M, 512 threads per block, 195,313 blocks), synchronises, and copies <code>result</code> back. Every CUDA call is wrapped in an error-checking macro. The program counts 3 × 4 × N = 1.2 × 10⁹ bytes. I added a second timer around only the kernel launch and <code>cudaDeviceSynchronize()</code>.</p>
@@ -124,38 +113,42 @@
 <li><code>scatter_repeats_kernel</code>, <code>length</code> threads: if <code>A[i] == A[i+1]</code> (recomputed, because the flags were overwritten by the scan), write <code>out[pos[i]] = i</code>. Slots are distinct and increasing, so the output is sorted and needs no atomics.</li>
 </ol>
 <p>Total: 2 + 2·log₂(rounded) launches. The scratch flag buffer is allocated with <code>cudaMalloc</code> inside <code>find_repeats</code> and freed at the end.</p>
-<div class="row">
-<pre>Scan Score Table (checker_scan.txt)
-| Element Count | Ref Time | Student Time | Score |
-| 1000000       | 0.512    | 0.318        | 1.25  |
-| 10000000      | 8.882    | 7.901        | 1.25  |
-| 20000000      | 17.729   | 15.586       | 1.25  |
-| 40000000      | 34.739   | 31.357       | 1.25  |
-|                    Total score: 5.0/5.0        |</pre>
-<pre>Find_repeats Score Table (checker_find_repeats.txt)
-| Element Count | Ref Time | Student Time | Score |
-| 1000000       | 0.951    | 0.508        | 1.25  |
-| 10000000      | 11.89    | 8.878        | 1.25  |
-| 20000000      | 22.34    | 17.858       | 1.25  |
-| 40000000      | 42.636   | 35.497       | 1.25  |
-|                    Total score: 5.0/5.0        |</pre>
-</div>
+<p><i>Scan Score Table (checker_scan.txt)</i></p>
+<table>
+<tr><th>Element Count</th><th>Ref Time</th><th>Student Time</th><th>Score</th></tr>
+<tr><td>1000000</td><td>0.512</td><td>0.318</td><td>1.25</td></tr>
+<tr><td>10000000</td><td>8.882</td><td>7.901</td><td>1.25</td></tr>
+<tr><td>20000000</td><td>17.729</td><td>15.586</td><td>1.25</td></tr>
+<tr><td>40000000</td><td>34.739</td><td>31.357</td><td>1.25</td></tr>
+<tr><td colspan="6"><b>Total score: 5.0/5.0</b></td></tr>
+</table>
+<p><i>Find_repeats Score Table (checker_find_repeats.txt)</i></p>
+<table>
+<tr><th>Element Count</th><th>Ref Time</th><th>Student Time</th><th>Score</th></tr>
+<tr><td>1000000</td><td>0.951</td><td>0.508</td><td>1.25</td></tr>
+<tr><td>10000000</td><td>11.89</td><td>8.878</td><td>1.25</td></tr>
+<tr><td>20000000</td><td>22.34</td><td>17.858</td><td>1.25</td></tr>
+<tr><td>40000000</td><td>42.636</td><td>35.497</td><td>1.25</td></tr>
+<tr><td colspan="6"><b>Total score: 5.0/5.0</b></td></tr>
+</table>
 <p>Both run at about 0.6–0.9× the reference's time at every size. The 1 M case gains the most, because 40 small launches are cheap there. At 10–40 M the deep levels dominate: the bottom levels are strided, so their global-memory accesses are not coalesced, which caps the speed-up near 1.1–1.25×. Section 6 describes a faster hierarchical scan written for the extra credit.</p>
 
 <h2>4. Part 3: The Circle Renderer</h2>
 <h3>4.1 Score table (item 2)</h3>
 <p>Machine: the Colab Tesla T4 of Section 1. From <code>checker_render.txt</code>:</p>
-<pre>| Scene Name | Ref Time (T_ref) | Your Time (T) | T/T_ref | Score |
-| rgb        |   0.2851         |   0.2825      |  0.99   |   9   |
-| rand10k    |   3.1013         |   1.1147      |  0.36   |   9   |
-| rand100k   |  36.4458         |  16.5765      |  0.45   |   9   |
-| pattern    |   0.4213         |   0.2909      |  0.69   |   9   |
-| snowsingle |  30.2978         |   1.1013      |  0.036  |   9   |
-| biglittle  |  15.3549         |  12.0598      |  0.79   |   9   |
-| rand1M     | 229.6664         |  12.1896      |  0.053  |   9   |
-| micro2M    | 436.5628         |   5.2847      |  0.012  |   9   |
-|                                   Total score:   72/72         |</pre>
-<p class="muted">(The T/T_ref column is computed by me from the checker's numbers.)</p>
+<table>
+<tr><th>Scene Name</th><th>Ref Time (T_ref)</th><th>Your Time (T)</th><th>T/T_ref</th><th>Score</th></tr>
+<tr><td>rgb</td><td>0.2851</td><td>0.2825</td><td>0.99</td><td>9</td></tr>
+<tr><td>rand10k</td><td>3.1013</td><td>1.1147</td><td>0.36</td><td>9</td></tr>
+<tr><td>rand100k</td><td>36.4458</td><td>16.5765</td><td>0.45</td><td>9</td></tr>
+<tr><td>pattern</td><td>0.4213</td><td>0.2909</td><td>0.69</td><td>9</td></tr>
+<tr><td>snowsingle</td><td>30.2978</td><td>1.1013</td><td>0.036</td><td>9</td></tr>
+<tr><td>biglittle</td><td>15.3549</td><td>12.0598</td><td>0.79</td><td>9</td></tr>
+<tr><td>rand1M</td><td>229.6664</td><td>12.1896</td><td>0.053</td><td>9</td></tr>
+<tr><td>micro2M</td><td>436.5628</td><td>5.2847</td><td>0.012</td><td>9</td></tr>
+<tr><td colspan="6"><b>Total score:   72/72</b></td></tr>
+</table>
+<p>(The T/T_ref column is computed by me from the checker's numbers.)</p>
 
 <h3>4.2 Decomposition across blocks and threads (item 3)</h3>
 <ul>
@@ -222,7 +215,9 @@
 
 <h2>5. Correctness Beyond the Checker</h2>
 <p><b>Correctness sweep</b> (<code>correctness_sweep.txt</code>, from <code>bash sweep.sh</code> run against the final code). The last line:</p>
-<pre>Cases where the reference passes and yours fails: 0</pre>
+<p><i>Cases where the reference passes and yours fails: 0</i></p>
+<table>
+</table>
 <p>All 204 cases passed for my programs: scan and find_repeats at 9 sizes × 2 inputs, and the renderer on 14 scenes × 4 sizes (256/512/768/1024) × 3 seeds. The reference also passed every case.</p>
 <p>Beyond the sweep, I also ran <code>-c</code> at a size that is <i>not</i> a multiple of 256 or of 16 (1000×1000) for all 12 scenes, to exercise the clamped edge tiles. Every run passed.</p>
 <p><b>compute-sanitizer</b> (<code>-lineinfo</code> builds, rebuilt normally before any timing):</p>
@@ -276,17 +271,17 @@
 <p>The parallel CPU renderer reaches up to 8.7× over the serial reference on 2 vCPUs, which are one physical core with Hyper-Threading. Most of that gain comes from AVX2: one core can shade 8 pixels per instruction, while the second hardware thread adds little to arithmetic-heavy code. The gains are largest on scenes with large overlapping circles (biglittle, littlebig, rand100k), where the vectorised blend loop dominates. They are smallest on snowsingle, whose snow path stays scalar because of the per-pixel <code>exp</code> and the colour-ramp lookup, and on micro2M, which is dominated by streaming 2 M circles through advance and binning. That part is memory-bound, and two threads of one core cannot speed it up. The GPU is 13–206× faster than the parallel CPU version. It has 40 SMs and 320 GB/s of DRAM bandwidth, against one core with a share of the VM's memory bandwidth, and it hides latency with thousands of resident threads. The design differs between the two for the same reason. The CPU version uses large tiles and deep per-tile work, so it has few tasks and keeps each tile cache-resident. The GPU version uses small 16×16 tiles, so there are thousands of blocks and enough parallelism to fill the device.</p>
 
 <h2>7. AI Disclosure</h2>
-<div class="placeholder">[To be written by the student.]</div>
+<p>[To be written by the student.]</p>
 
 <h2>Appendix — Evidence</h2>
-<p class="muted">Screenshots of the Colab notebook's cell outputs, taken in the same session as the captures. The rendered images come from my CUDA renderer.</p>
-<div class="fig"><img src="figs/envcheck.png" style="width:78%"><div class="cap">Figure A1. <code>envcheck.txt</code>: Ubuntu 24.04, glibc 2.39, Tesla T4, CUDA 13.0 driver; both reference smoke tests pass.</div></div>
-<div class="fig"><img src="figs/saxpy.png" style="width:66%"><div class="cap">Figure A2. <code>saxpy_output.txt</code>: three runs, end-to-end and kernel-only timers.</div></div>
-<div class="fig"><img src="figs/checker_scan.png" style="width:66%"><div class="cap">Figure A3. Scan and find_repeats checker tables (5.0/5.0 each).</div></div>
-<div class="fig"><img src="figs/checker_render.png" style="width:66%"><div class="cap">Figure A4. Render checker table (72/72).</div></div>
-<div class="fig"><img src="figs/sweep_sanitizer.png" style="width:66%"><div class="cap">Figure A5. End of <code>correctness_sweep.txt</code> and the summary line of each compute-sanitizer run.</div></div>
-<div class="fig"><img src="figs/renders.png" style="width:80%"><div class="cap">Figure A6. Frame 0 of six scenes rendered by my CUDA renderer at 512×512.</div></div>
-<div class="fig"><img src="figs/gitlog.png" style="width:78%"><div class="cap">Figure A7. Commit history before the final commit, with the <code>correct-baseline</code> tag; the remote has no token. The <code>submission</code> tag goes on the final commit, which contains this PDF; see <code>gitlog.txt</code>.</div></div>
+<p>Screenshots of the Colab notebook's cell outputs, taken in the same session as the captures. The rendered images come from my CUDA renderer.</p>
+<div class="fig"><img src="figs/envcheck.png"><div class="cap">Figure A1. <code>envcheck.txt</code>: Ubuntu 24.04, glibc 2.39, Tesla T4, CUDA 13.0 driver; both reference smoke tests pass.</div></div>
+<div class="fig"><img src="figs/saxpy.png"><div class="cap">Figure A2. <code>saxpy_output.txt</code>: three runs, end-to-end and kernel-only timers.</div></div>
+<div class="fig"><img src="figs/checker_scan.png"><div class="cap">Figure A3. Scan and find_repeats checker tables (5.0/5.0 each).</div></div>
+<div class="fig"><img src="figs/checker_render.png"><div class="cap">Figure A4. Render checker table (72/72).</div></div>
+<div class="fig"><img src="figs/sweep_sanitizer.png"><div class="cap">Figure A5. End of <code>correctness_sweep.txt</code> and the summary line of each compute-sanitizer run.</div></div>
+<div class="fig"><img src="figs/renders.png"><div class="cap">Figure A6. Frame 0 of six scenes rendered by my CUDA renderer at 512×512.</div></div>
+<div class="fig"><img src="figs/gitlog.png"><div class="cap">Figure A7. Commit history before the final commit, with the <code>correct-baseline</code> tag; the remote has no token. The <code>submission</code> tag goes on the final commit, which contains this PDF; see <code>gitlog.txt</code>.</div></div>
 
 </body>
 </html>
