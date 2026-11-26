@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -13,6 +14,23 @@
 #include "CycleTimer.h"
 
 #define THREADS_PER_BLOCK 256
+
+// Error-check macro for CUDA API calls: prints file/line and aborts on failure.
+#define cudaCheckError(ans) { cudaAssert((ans), __FILE__, __LINE__); }
+static inline void cudaAssert(cudaError_t code, const char *file, int line, bool abort = true)
+{
+    if (code != cudaSuccess) {
+        fprintf(stderr, "CUDA Error: %s at %s:%d\n", cudaGetErrorString(code), file, line);
+        if (abort) exit(code);
+    }
+}
+// Checks for kernel launch errors (non-blocking; does not synchronize).
+#define cudaCheckLaunch() cudaCheckError(cudaGetLastError())
+
+// ceil-div helper: number of blocks needed to cover `n` threads
+static inline int numBlocksFor(int n) {
+    return (n + THREADS_PER_BLOCK - 1) / THREADS_PER_BLOCK;
+}
 
 
 // helper function to round an integer up to the next power of 2
@@ -42,19 +60,73 @@ static inline int nextPow2(int n) {
 // Also, as per the comments in cudaScan(), you can implement an
 // "in-place" scan, since the timing harness makes a copy of input and
 // places it in result
+// ---------------------------------------------------------------------
+// Scan kernels (work-efficient Blelloch scan, one kernel launch per level)
+//
+// At level `two_d` the pseudocode's parallel loop is
+//     parallel_for (i = 0; i < rounded; i += 2*two_d)
+// which has exactly rounded / (2*two_d) iterations. We launch exactly that
+// many CUDA threads (numThreads), and thread `idx` handles i = idx*2*two_d.
+// Extra threads in the last (ceil-div) block exit via the bounds check.
+// ---------------------------------------------------------------------
+__global__ void upsweep_kernel(int* data, int two_d, int numThreads)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= numThreads) return;
+    int two_dplus1 = 2 * two_d;
+    int i = idx * two_dplus1;            // < rounded, so no overflow
+    data[i + two_dplus1 - 1] += data[i + two_d - 1];
+}
+
+__global__ void downsweep_kernel(int* data, int two_d, int numThreads)
+{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= numThreads) return;
+    int two_dplus1 = 2 * two_d;
+    int i = idx * two_dplus1;
+    int t = data[i + two_d - 1];
+    data[i + two_d - 1] = data[i + two_dplus1 - 1];
+    data[i + two_dplus1 - 1] += t;
+}
+
 void exclusive_scan(int* input, int N, int* result)
 {
+    // In-place scan on `result` (the harness already copied input into
+    // result, and `input` may alias `result` when called from
+    // find_repeats), so `input` is not read here.
+    (void)input;
+    if (N <= 0) return;
 
-    // CS149 TODO:
-    //
-    // Implement your exclusive scan implementation here.  Keep in
-    // mind that although the arguments to this function are device
-    // allocated arrays, this is a function that is running in a thread
-    // on the CPU.  Your implementation will need to make multiple calls
-    // to CUDA kernel functions (that you must write) to implement the
-    // scan.
+    // result is allocated with nextPow2(N) elements (see cudaScan()).
+    int rounded = nextPow2(N);
 
+    // Elements [N, rounded) are uninitialized; zero them so they act as
+    // identity values and non-power-of-two sizes scan correctly.
+    if (rounded > N) {
+        cudaCheckError(cudaMemset(result + N, 0, sizeof(int) * (rounded - N)));
+    }
 
+    // Upsweep: two_d = 1, 2, 4, ..., rounded/2.
+    // Threads per launch = rounded / (2*two_d) (computed below as numThreads).
+    // First launch: rounded/2 threads. Last launch (two_d = rounded/2):
+    // rounded / rounded = 1 thread, i.e. 1 block with 1 live thread.
+    for (int two_d = 1; two_d <= rounded / 2; two_d *= 2) {
+        int numThreads = rounded / (2 * two_d);
+        upsweep_kernel<<<numBlocksFor(numThreads), THREADS_PER_BLOCK>>>(result, two_d, numThreads);
+        cudaCheckLaunch();
+    }
+
+    // Clear the last element (root of the tree) -> identity for exclusive scan.
+    // For N == 1 (rounded == 1) no loop runs and this sets result[0] = 0.
+    cudaCheckError(cudaMemset(result + rounded - 1, 0, sizeof(int)));
+
+    // Downsweep: two_d = rounded/2, ..., 2, 1.
+    // Threads per launch = rounded / (2*two_d): 1 thread first, rounded/2 last.
+    for (int two_d = rounded / 2; two_d >= 1; two_d /= 2) {
+        int numThreads = rounded / (2 * two_d);
+        downsweep_kernel<<<numBlocksFor(numThreads), THREADS_PER_BLOCK>>>(result, two_d, numThreads);
+        cudaCheckLaunch();
+    }
 }
 
 
@@ -147,21 +219,58 @@ double cudaScanThrust(int* inarray, int* end, int* resultarray) {
 // indices `i` for which `device_input[i] == device_input[i+1]`.
 //
 // Returns the total number of pairs found
+// flags[i] = 1 if i < length-1 and A[i] == A[i+1], else 0.
+// Launched with `rounded` = nextPow2(length) threads so the padded region of
+// the flag buffer is also written (with 0). A[i+1] is only read when
+// i+1 < length, so we never read past the valid input.
+__global__ void flag_repeats_kernel(const int* A, int length, int rounded, int* flags)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rounded) return;
+    int f = 0;
+    if (i < length - 1 && A[i] == A[i + 1]) f = 1;
+    flags[i] = f;
+}
+
+// After exclusive scan, scan[i] = number of repeats at indices < i, which is
+// exactly the output slot for index i. Launched with `length` threads; the
+// flag is recomputed from A (the flag buffer was scanned in place).
+__global__ void scatter_repeats_kernel(const int* A, int length, const int* scan, int* output)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= length - 1) return;
+    if (A[i] == A[i + 1]) output[scan[i]] = i;
+}
+
 int find_repeats(int* device_input, int length, int* device_output) {
 
-    // CS149 TODO:
-    //
-    // Implement this function. You will probably want to
-    // make use of one or more calls to exclusive_scan(), as well as
-    // additional CUDA kernel launches.
-    //    
-    // Note: As in the scan code, the calling code ensures that
-    // allocated arrays are a power of 2 in size, so you can use your
-    // exclusive_scan function with them. However, your implementation
-    // must ensure that the results of find_repeats are correct given
-    // the actual array length.
+    if (length <= 1) return 0;   // need at least two elements for a pair
 
-    return 0; 
+    int rounded = nextPow2(length);
+
+    // Scratch buffer: flags, scanned in place (sized to next power of two
+    // as exclusive_scan requires).
+    int* device_scan = nullptr;
+    cudaCheckError(cudaMalloc((void**)&device_scan, sizeof(int) * rounded));
+
+    // 1) Flag kernel: `rounded` threads total.
+    flag_repeats_kernel<<<numBlocksFor(rounded), THREADS_PER_BLOCK>>>(device_input, length, rounded, device_scan);
+    cudaCheckLaunch();
+
+    // 2) In-place exclusive scan of the flags.
+    exclusive_scan(device_scan, length, device_scan);
+
+    // 3) Total count = scan[length-1] + flag[length-1]; flag[length-1] is
+    //    always 0 (no element after the last), so total = scan[length-1].
+    int total = 0;
+    cudaCheckError(cudaMemcpy(&total, device_scan + length - 1, sizeof(int), cudaMemcpyDeviceToHost));
+
+    // 4) Scatter kernel: `length` threads total (bounds check i < length-1).
+    scatter_repeats_kernel<<<numBlocksFor(length), THREADS_PER_BLOCK>>>(device_input, length, device_scan, device_output);
+    cudaCheckLaunch();
+
+    cudaCheckError(cudaFree(device_scan));   // implicitly waits for scatter
+    return total;
 }
 
 
