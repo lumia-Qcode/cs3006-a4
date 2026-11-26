@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -6,6 +7,17 @@
 
 #include "CycleTimer.h"
 
+// Error-checking helper (from the CS149 handout): wrap every CUDA API
+// call so failures are reported with file/line instead of silently ignored.
+#define cudaCheckError(ans) { cudaAssert((ans), __FILE__, __LINE__); }
+inline void cudaAssert(cudaError_t code, const char *file, int line, bool abort=true)
+{
+    if (code != cudaSuccess) {
+        fprintf(stderr, "CUDA Error: %s at %s:%d\n",
+                cudaGetErrorString(code), file, line);
+        if (abort) exit(code);
+    }
+}
 
 // return GB/sec
 float GBPerSec(int bytes, float sec) {
@@ -66,33 +78,32 @@ void saxpyCuda(int N, float alpha, float* xarray, float* yarray, float* resultar
     float* device_y = nullptr;
     float* device_result = nullptr;
     
-    //
-    // CS149 TODO: allocate device memory buffers on the GPU using cudaMalloc.
-    //
-    // We highly recommend taking a look at NVIDIA's
-    // tutorial, which clearly walks you through the few lines of code
-    // you need to write for this part of the assignment:
-    //
-    // https://devblogs.nvidia.com/easy-introduction-cuda-c-and-c/
-    //
-        
+    // allocate device memory buffers on the GPU
+    const size_t arrayBytes = sizeof(float) * N;
+    cudaCheckError(cudaMalloc(&device_x, arrayBytes));
+    cudaCheckError(cudaMalloc(&device_y, arrayBytes));
+    cudaCheckError(cudaMalloc(&device_result, arrayBytes));
+
     // start timing after allocation of device memory
     double startTime = CycleTimer::currentSeconds();
 
-    //
-    // CS149 TODO: copy input arrays to the GPU using cudaMemcpy
-    //
+    // copy input arrays to the GPU
+    cudaCheckError(cudaMemcpy(device_x, xarray, arrayBytes, cudaMemcpyHostToDevice));
+    cudaCheckError(cudaMemcpy(device_y, yarray, arrayBytes, cudaMemcpyHostToDevice));
 
-   
     // run CUDA kernel. (notice the <<< >>> brackets indicating a CUDA
-    // kernel launch) Execution on the GPU occurs here.
+    // kernel launch) Execution on the GPU occurs here. Kernel launches
+    // are asynchronous, so cudaDeviceSynchronize() is required before
+    // stopping the kernel-only timer.
+    double kernelStartTime = CycleTimer::currentSeconds();
     saxpy_kernel<<<blocks, threadsPerBlock>>>(N, alpha, device_x, device_y, device_result);
+    cudaCheckError(cudaGetLastError());       // launch configuration errors
+    cudaCheckError(cudaDeviceSynchronize());  // errors during kernel execution
+    double kernelEndTime = CycleTimer::currentSeconds();
 
-    //
-    // CS149 TODO: copy result from GPU back to CPU using cudaMemcpy
-    //
+    // copy result from GPU back to CPU (cudaMemcpy blocks until done)
+    cudaCheckError(cudaMemcpy(resultarray, device_result, arrayBytes, cudaMemcpyDeviceToHost));
 
-    
     // end timing after result has been copied back into host memory
     double endTime = CycleTimer::currentSeconds();
 
@@ -103,12 +114,14 @@ void saxpyCuda(int N, float alpha, float* xarray, float* yarray, float* resultar
     }
 
     double overallDuration = endTime - startTime;
+    double kernelDuration = kernelEndTime - kernelStartTime;
     printf("Effective BW by CUDA saxpy: %.3f ms\t\t[%.3f GB/s]\n", 1000.f * overallDuration, GBPerSec(totalBytes, overallDuration));
+    printf("Kernel time:                %.3f ms\t\t[%.3f GB/s]\n", 1000.f * kernelDuration, GBPerSec(totalBytes, kernelDuration));
 
-    //
-    // CS149 TODO: free memory buffers on the GPU using cudaFree
-    //
-    
+    // free memory buffers on the GPU
+    cudaCheckError(cudaFree(device_x));
+    cudaCheckError(cudaFree(device_y));
+    cudaCheckError(cudaFree(device_result));
 }
 
 void printCudaInfo() {
