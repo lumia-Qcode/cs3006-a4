@@ -8,6 +8,12 @@
 #include <cuda_runtime.h>
 #include <driver_functions.h>
 
+// CUB (ships with the CUDA toolkit as part of CCCL) provides the device-wide
+// exclusive scan and the stable radix sort used by the binning pre-pass.
+#include <cub/device/device_scan.cuh>
+#include <cub/device/device_radix_sort.cuh>
+#include <climits>
+
 #include "cudaRenderer.h"
 #include "image.h"
 #include "noise.h"
@@ -323,63 +329,230 @@ __global__ void kernelAdvanceSnowflake() {
     *((float3*)velocityPtr) = velocity;
 }
 
-// ---------------------------------------------------------------------------
-// Tiled renderer (Part 3)
+// ===========================================================================
+// Tiled renderer with a global binning pre-pass (Part 3)
 //
-// Work decomposition:
-//   * One thread block owns one TILE_DIM x TILE_DIM (16x16) tile of pixels.
-//   * One thread owns exactly one pixel of that tile.
+// Why binning: the plain tiled renderer makes every tile block read and test
+// all N circles (4096 tiles x 2M circles at 1024^2). Binning first builds, for
+// every 16x16 tile, the list of circles whose bounding box touches that tile,
+// so each tile block only reads the circles that can actually matter to it.
 //
-// Ordering: circles are processed in batches of BLOCKSIZE (256) in ascending
-//   index order. Within a batch, the exclusive scan compacts the circles that
-//   overlap the tile into a dense list *without reordering them* (the slot of
-//   circle i is the number of overlapping circles with smaller index). Each
-//   thread then walks that list front to back, so every pixel receives its
-//   updates in exactly the original circle order.
+// Per frame, render() runs (for numCircles >= BIN_MIN_CIRCLES):
 //
-// Atomicity: no atomics are needed because a pixel is owned by exactly one
-//   thread in the whole grid; nobody else ever reads or writes it. The pixel's
-//   color lives in a register for the whole frame and is written back once.
-// ---------------------------------------------------------------------------
+//   A  kernelBinCount      1 thread per circle: count[i] = #tiles its
+//                          (conservative, image-clipped) bbox overlaps.
+//   S  cub ExclusiveSum    offset[i] = sum_{k<i} count[k]; offset[N] = P,
+//                          the total number of (tile, circle) pairs. P is
+//                          copied back to the host to size the next steps.
+//   B  kernelBinWrite      1 thread per circle: writes its pairs
+//                          (key = tileId, value = circleIdx) into slots
+//                          [offset[i], offset[i]+count[i]). Because offsets are
+//                          a prefix sum over circle index, the pair array is in
+//                          circle-major order: all pairs of circle 0, then all
+//                          of circle 1, ...
+//   R  cub radix SortPairs sort pairs by tile key. LSD radix sort is STABLE, so
+//                          pairs with equal key keep their input order, i.e.
+//                          inside each tile the circle indices stay ascending.
+//                          end_bit = ceil(log2(numTiles)) -> fewer passes.
+//   C  kernelTileRanges    1 thread per sorted pair: thread j is the first pair
+//                          of its tile if key[j] != key[j-1] (writes
+//                          tileStart[key] = j), and the last if
+//                          key[j] != key[j+1] (writes tileEnd[key] = j+1).
+//                          tileStart/tileEnd are memset to 0 first, so tiles
+//                          with no circles get the empty range [0, 0).
+//   Shade kernelRenderPixels<SNOW, true>
+//                          one block per tile reads circle indices
+//                          binCircle[tileStart[t] .. tileEnd[t]) in batches of
+//                          256 and shades exactly like the unbinned kernel.
+//
+// No atomics anywhere:
+//   * A and B: thread i writes only count[i] and only its own disjoint slot
+//     range [offset[i], offset[i+1]) (disjoint by construction of the scan).
+//   * C: a tile's start boundary (and its end boundary) is a single unique
+//     position j in the sorted array, so exactly one thread writes
+//     tileStart[k] and exactly one writes tileEnd[k].
+//   * Shade: every pixel is owned by exactly one thread of the whole grid.
+//
+// Tiny scenes (rgb, rgby, pattern, hypnosis, fireworks: < BIN_MIN_CIRCLES) skip
+// the pre-pass: its fixed cost (several launches plus a device->host copy of
+// P) would exceed what it saves, so they use the original unbinned kernel
+// (the same template with BINNED = false, i.e. identical to the old code).
+// ===========================================================================
 
 #define TILE_DIM 16
 #define BLOCKSIZE (TILE_DIM * TILE_DIM)   // 256 threads == 256 circles per batch
-#define SCAN_BLOCK_DIM BLOCKSIZE          // required by exclusiveScan.cu_inl
 
-typedef unsigned int uint;                // used by exclusiveScan.cu_inl
-#include "exclusiveScan.cu_inl"
+// Scenes with fewer circles than this use the unbinned kernel
+// (rgb, rgby, pattern (1217 circles), hypnosis, fireworks). Measured on the T4:
+// with threshold 1024, binned pattern took 0.60 ms vs 0.48 ms ref (score 8/9),
+// because the fixed pre-pass cost dominates such a small scene.
+#define BIN_MIN_CIRCLES 2048
+
+// Initial capacity of the pair buffers (grown lazily if a frame needs more).
+#define INITIAL_PAIR_CAPACITY (16u * 1024u * 1024u)
+
+typedef unsigned int uint;
+typedef unsigned long long u64;           // counts/offsets: P cannot overflow
 #include "circleBoxTest.cu_inl"
 
+// ---------------------------------------------------------------------------
+// circleTileBBox -- conservative tile bounding box of circle i, clipped to the
+// image. Returns false if the circle cannot touch any pixel center.
+//
+// Pixel px (center (px+0.5)/W) can only be covered if
+//     (cx - r) * W - 0.5 <= px <= (cx + r) * W - 0.5.
+// We use the looser integer bounds floor((cx-r)*W) .. floor((cx+r)*W), which
+// keep ~half a pixel of slack on each side; together with the slightly padded
+// radius this absorbs any float rounding, so a circle is never dropped from a
+// tile it really contributes to (over-inclusion is harmless: the shading
+// kernel re-tests and the per-pixel test rejects it).
+// Computing in float and clamping BEFORE converting to int avoids integer
+// overflow for circles far off screen. The negated comparisons also reject NaN.
+// ---------------------------------------------------------------------------
+__device__ __inline__ bool
+circleTileBBox(int i, int& tx0, int& tx1, int& ty0, int& ty1) {
+    const int width  = cuConstRendererParams.imageWidth;
+    const int height = cuConstRendererParams.imageHeight;
+
+    const float3 p = *(const float3*)(&cuConstRendererParams.position[3 * i]);
+    const float  r = cuConstRendererParams.radius[i] * 1.0001f + 1e-6f;
+
+    const float fx0 = floorf((p.x - r) * static_cast<float>(width));
+    const float fx1 = floorf((p.x + r) * static_cast<float>(width));
+    const float fy0 = floorf((p.y - r) * static_cast<float>(height));
+    const float fy1 = floorf((p.y + r) * static_cast<float>(height));
+
+    const float maxX = static_cast<float>(width  - 1);
+    const float maxY = static_cast<float>(height - 1);
+
+    if (!(fx1 >= 0.f && fx0 <= maxX && fy1 >= 0.f && fy0 <= maxY))
+        return false;   // entirely off screen (or NaN)
+
+    const int px0 = static_cast<int>(fmaxf(fx0, 0.f));
+    const int px1 = static_cast<int>(fminf(fx1, maxX));
+    const int py0 = static_cast<int>(fmaxf(fy0, 0.f));
+    const int py1 = static_cast<int>(fminf(fy1, maxY));
+
+    tx0 = px0 / TILE_DIM;  tx1 = px1 / TILE_DIM;
+    ty0 = py0 / TILE_DIM;  ty1 = py1 / TILE_DIM;
+    return true;
+}
+
+// Kernel A: thread i owns circle i and writes only count[i].
+__global__ void kernelBinCount(u64* count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cuConstRendererParams.numCircles)
+        return;
+    int tx0, tx1, ty0, ty1;
+    u64 c = 0;
+    if (circleTileBBox(i, tx0, tx1, ty0, ty1))
+        c = static_cast<u64>(tx1 - tx0 + 1) * static_cast<u64>(ty1 - ty0 + 1);
+    count[i] = c;
+}
+
+// Kernel B: thread i owns circle i and writes only the pair slots
+// [offset[i], offset[i] + count[i]) -- disjoint from every other circle's.
+// The bbox is recomputed with the same function, so it yields exactly
+// count[i] pairs.
+__global__ void kernelBinWrite(const u64* offset, uint* keys, uint* vals, int tilesX) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cuConstRendererParams.numCircles)
+        return;
+    int tx0, tx1, ty0, ty1;
+    if (!circleTileBBox(i, tx0, tx1, ty0, ty1))
+        return;
+    u64 o = offset[i];
+    for (int ty = ty0; ty <= ty1; ty++) {
+        for (int tx = tx0; tx <= tx1; tx++) {
+            keys[o] = static_cast<uint>(ty * tilesX + tx);
+            vals[o] = static_cast<uint>(i);
+            o++;
+        }
+    }
+}
+
+// Kernel C: thread j owns sorted pair j. Writes tileStart/tileEnd only at
+// the (unique) boundaries of a run of equal keys, so no two threads ever
+// write the same entry.
+__global__ void kernelTileRanges(const uint* keys, int numPairs,
+                                 uint* tileStart, uint* tileEnd) {
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= numPairs)
+        return;
+    const uint k = keys[j];
+    if (j == 0 || keys[j - 1] != k)
+        tileStart[k] = static_cast<uint>(j);
+    if (j == numPairs - 1 || keys[j + 1] != k)
+        tileEnd[k] = static_cast<uint>(j + 1);
+}
+
+// ---------------------------------------------------------------------------
 // kernelRenderPixels -- (CUDA device code)
 //
+// What a block owns : one TILE_DIM x TILE_DIM (16x16) tile of pixels; tile id
+//                     = blockIdx.y * gridDim.x + blockIdx.x, the same
+//                     numbering kernel B used for the keys.
+// What a thread owns: exactly one pixel of that tile (its color lives in a
+//                     register for the whole frame and is written back once).
+//
+// Circle list of the block:
+//   BINNED = false : circles 0 .. numCircles-1        (original kernel)
+//   BINNED = true  : binCircle[tileStart[t] .. tileEnd[t]), which is
+//                    ascending circle index thanks to the stable sort.
+// The list is processed in batches of BLOCKSIZE (256) entries, front to back.
+//
+// Ordering: within a batch, a warp-ballot exclusive scan compacts the circles that pass
+//   the exact tile-box test into a dense list *without reordering them* (the
+//   slot of an entry is the number of passing entries before it). Each thread
+//   walks that list front to back and batches are processed in order, so
+//   every pixel receives its updates in exactly increasing circle order.
+//
+// Atomicity: no atomics -- a pixel is read and written by one thread only.
+//
+// The re-test against the exact tile box is still useful in the binned path:
+//   the bin only uses the circle's square bbox, so a big circle is binned to
+//   tiles near its bbox corners that it does not actually touch.
+//
 // SNOW selects the snowflake shading path at compile time so the scene test
-// is not evaluated in the inner loop.
-template <bool SNOW>
-__global__ void kernelRenderPixels() {
+// is not evaluated in the inner loop. The shading math is unchanged.
+// ---------------------------------------------------------------------------
+template <bool SNOW, bool BINNED>
+__global__ void kernelRenderPixels(const uint* __restrict__ tileStart,
+                                   const uint* __restrict__ tileEnd,
+                                   const uint* __restrict__ binCircle) {
 
-    // Shared memory (~11 KB per block):
-    //   sFlag    : 1 if circle (batchStart + t) may overlap this tile, else 0
-    //   sPos     : exclusive scan of sFlag = slot in the compacted list
-    //   sScratch : scratch space needed by sharedMemExclusiveScan (2*N)
-    //   sCircle  : compacted overlapping circles, in order: (x, y, z, radius)
-    //   sColor   : per compacted circle: rgb (normal scenes), or
-    //              (maxAlpha, -, -) for the snowflake scenes
-    __shared__ uint   sFlag[BLOCKSIZE];
-    __shared__ uint   sPos[BLOCKSIZE];
-    __shared__ uint   sScratch[2 * BLOCKSIZE];
+    // Shared memory (~7 KB per block):
+    //   sWarpCount : number of overlapping entries found by each of 8 warps  32 B
+    //   sCircle    : compacted overlapping circles, in order: (x, y, z, rad) 4 KB
+    //   sColor     : per compacted circle: rgb (normal scenes), or           3 KB
+    //                (maxAlpha, -, -) for the snowflake scenes
+    // (An earlier version used sharedMemExclusiveScan from exclusiveScan.cu_inl
+    //  over 256 flags; the warp-ballot compaction below replaced it because it
+    //  needs one __syncthreads instead of ~10 and was measurably faster.)
+    __shared__ uint   sWarpCount[BLOCKSIZE / 32];
     __shared__ float4 sCircle[BLOCKSIZE];
     __shared__ float3 sColor[BLOCKSIZE];
 
     // linear index must be y-major so that 32 consecutive indices form a warp
-    // (required by the warp-level part of the scan)
+    // (required by the warp-ballot compaction: warp w = rows 2w and 2w+1)
     const int tid = threadIdx.y * blockDim.x + threadIdx.x;
 
     const int width  = cuConstRendererParams.imageWidth;
     const int height = cuConstRendererParams.imageHeight;
-    const int numCircles = cuConstRendererParams.numCircles;
     const float* position = cuConstRendererParams.position;
     const float* radius   = cuConstRendererParams.radius;
     const float* color    = cuConstRendererParams.color;
+
+    // This block's circle list [listBegin, listEnd). Both values are the
+    // same for every thread of the block, so the batch loop below (and all
+    // the __syncthreads inside it) is executed uniformly by the whole block.
+    int listBegin = 0;
+    int listEnd   = cuConstRendererParams.numCircles;
+    if (BINNED) {
+        const int tileId = blockIdx.y * gridDim.x + blockIdx.x;
+        listBegin = static_cast<int>(tileStart[tileId]);
+        listEnd   = static_cast<int>(tileEnd[tileId]);
+    }
 
     // pixel range of this tile, clamped for images not divisible by 16
     const int tileX0 = blockIdx.x * TILE_DIM;
@@ -416,14 +589,16 @@ __global__ void kernelRenderPixels() {
         pix = *imgPtr;
     }
 
-    for (int batchStart = 0; batchStart < numCircles; batchStart += BLOCKSIZE) {
+    for (int batchStart = listBegin; batchStart < listEnd; batchStart += BLOCKSIZE) {
 
-        // ---- 1. each thread tests one circle of the batch against the tile
-        const int ci = batchStart + tid;
+        // ---- 1. each thread loads one list entry and tests it against the tile
+        const int j = batchStart + tid;
         uint flag = 0;
+        int ci = 0;
         float3 p = make_float3(0.f, 0.f, 0.f);
         float rad = 0.f;
-        if (ci < numCircles) {
+        if (j < listEnd) {
+            ci = BINNED ? static_cast<int>(binCircle[j]) : j;
             p = *(const float3*)(&position[3 * ci]);
             rad = radius[ci];
             // slightly padded radius: guards against float rounding
@@ -432,20 +607,31 @@ __global__ void kernelRenderPixels() {
             flag = (circleInBoxConservative(p.x, p.y, r, boxL, boxR, boxT, boxB) &&
                     circleInBox(p.x, p.y, r, boxL, boxR, boxT, boxB)) ? 1u : 0u;
         }
-        sFlag[tid] = flag;
-        // all flags of this batch visible before the scan reads them
+        // ---- 2. order-preserving exclusive scan of the flags, warp-ballot style.
+        // Every one of the 256 threads executes the ballot (full mask is valid).
+        // Within a warp, a thread's rank = number of set flags in lower lanes;
+        // across warps, warp w's offset = sum of the counts of warps 0..w-1.
+        // Lower tid => lower list entry => lower circle index, so slots are
+        // assigned in ascending circle order (this is what guarantees ORDER).
+        const unsigned lane = tid & 31;
+        const unsigned warp = tid >> 5;
+        const unsigned ballot = __ballot_sync(0xffffffffu, flag);
+        const unsigned rankInWarp = __popc(ballot & ((1u << lane) - 1u));
+        if (lane == 0) sWarpCount[warp] = __popc(ballot);
+        // SYNC 1: all 8 per-warp counts visible before anyone sums them
         __syncthreads();
 
-        // ---- 2. exclusive scan: sPos[t] = #overlapping circles before t
-        sharedMemExclusiveScan(tid, sFlag, sPos, sScratch, BLOCKSIZE);
-        // scan results (sPos) complete and visible to all threads
-        __syncthreads();
-
-        const uint count = sPos[BLOCKSIZE - 1] + sFlag[BLOCKSIZE - 1];
+        uint warpOffset = 0, count = 0;
+        #pragma unroll
+        for (int w = 0; w < BLOCKSIZE / 32; w++) {
+            const uint c = sWarpCount[w];
+            warpOffset += (w < (int)warp) ? c : 0u;
+            count += c;
+        }
 
         // ---- 3. order-preserving compaction into shared memory
         if (flag) {
-            const uint slot = sPos[tid];
+            const uint slot = warpOffset + rankInWarp;
             sCircle[slot] = make_float4(p.x, p.y, p.z, rad);
             if (SNOW) {
                 const float kCircleMaxAlpha = .5f;
@@ -456,7 +642,8 @@ __global__ void kernelRenderPixels() {
                 sColor[slot] = *(const float3*)(&color[3 * ci]);
             }
         }
-        // compacted list fully written before anyone shades with it
+        // SYNC 2: compacted list fully written before anyone shades with it
+        // (this also guarantees every thread has finished reading sWarpCount)
         __syncthreads();
 
         // ---- 4. shade own pixel with the compacted circles, in order
@@ -491,8 +678,8 @@ __global__ void kernelRenderPixels() {
                 pix.w = alpha + pix.w;
             }
         }
-        // everyone finished reading sCircle/sColor/sFlag/sPos before the
-        // next batch overwrites them
+        // SYNC 3: everyone finished reading sCircle/sColor before the next
+        // batch overwrites them
         __syncthreads();
     }
 
@@ -501,6 +688,86 @@ __global__ void kernelRenderPixels() {
         *imgPtr = pix;
 }
 ////////////////////////////////////////////////////////////////////////////////////////
+
+// ---------------------------------------------------------------------------
+// Device buffers of the binning pre-pass. cudaRenderer.h is not modified, so
+// they live at file scope (one renderer object exists per process).
+//   gBinCount   [numCircles+1] u64  : kernel A output (entry N stays 0)
+//   gBinOffset  [numCircles+1] u64  : exclusive scan of gBinCount; [N] = P
+//   gKeysIn/gValsIn   [cap]   uint  : pairs in circle-major order (kernel B)
+//   gKeysOut/gValsOut [cap]   uint  : pairs sorted by tile (radix sort)
+//   gTileStart/gTileEnd [numTiles] uint : per-tile range into gValsOut
+//   gTemp                            : CUB temporary storage (scan and sort)
+// ---------------------------------------------------------------------------
+static u64*   gBinCount    = NULL;
+static u64*   gBinOffset   = NULL;
+static uint*  gKeysIn      = NULL;
+static uint*  gValsIn      = NULL;
+static uint*  gKeysOut     = NULL;
+static uint*  gValsOut     = NULL;
+static size_t gPairCap     = 0;
+static uint*  gTileStart   = NULL;
+static uint*  gTileEnd     = NULL;
+static int    gNumTilesCap = 0;
+static void*  gTemp        = NULL;
+static size_t gTempBytes   = 0;
+
+static void freePairBuffers() {
+    if (gKeysIn)  cudaFree(gKeysIn);
+    if (gValsIn)  cudaFree(gValsIn);
+    if (gKeysOut) cudaFree(gKeysOut);
+    if (gValsOut) cudaFree(gValsOut);
+    gKeysIn = gValsIn = gKeysOut = gValsOut = NULL;
+    gPairCap = 0;
+}
+
+static void ensurePairCapacity(size_t numPairs) {
+    if (numPairs <= gPairCap)
+        return;
+    // first allocation: at least INITIAL_PAIR_CAPACITY; regrowth: +25%
+    // headroom so an animated scene does not reallocate every frame
+    size_t cap = (gPairCap == 0) ? numPairs : numPairs + numPairs / 4;
+    if (cap < INITIAL_PAIR_CAPACITY) cap = INITIAL_PAIR_CAPACITY;
+    if (cap > static_cast<size_t>(INT_MAX)) cap = static_cast<size_t>(INT_MAX);
+    freePairBuffers();   // contents need not survive: pairs are rebuilt each frame
+    cudaCheckError(cudaMalloc(&gKeysIn,  sizeof(uint) * cap));
+    cudaCheckError(cudaMalloc(&gValsIn,  sizeof(uint) * cap));
+    cudaCheckError(cudaMalloc(&gKeysOut, sizeof(uint) * cap));
+    cudaCheckError(cudaMalloc(&gValsOut, sizeof(uint) * cap));
+    gPairCap = cap;
+}
+
+static void ensureTileCapacity(int numTiles) {
+    if (numTiles <= gNumTilesCap)
+        return;
+    if (gTileStart) cudaFree(gTileStart);
+    if (gTileEnd)   cudaFree(gTileEnd);
+    cudaCheckError(cudaMalloc(&gTileStart, sizeof(uint) * numTiles));
+    cudaCheckError(cudaMalloc(&gTileEnd,   sizeof(uint) * numTiles));
+    gNumTilesCap = numTiles;
+}
+
+static void ensureTempCapacity(size_t bytes) {
+    if (bytes <= gTempBytes)
+        return;
+    if (gTemp) cudaFree(gTemp);
+    cudaCheckError(cudaMalloc(&gTemp, bytes));
+    gTempBytes = bytes;
+}
+
+static void freeBinningBuffers() {
+    freePairBuffers();
+    if (gBinCount)  cudaFree(gBinCount);
+    if (gBinOffset) cudaFree(gBinOffset);
+    if (gTileStart) cudaFree(gTileStart);
+    if (gTileEnd)   cudaFree(gTileEnd);
+    if (gTemp)      cudaFree(gTemp);
+    gBinCount = gBinOffset = NULL;
+    gTileStart = gTileEnd = NULL;
+    gTemp = NULL;
+    gNumTilesCap = 0;
+    gTempBytes = 0;
+}
 
 
 CudaRenderer::CudaRenderer() {
@@ -539,6 +806,8 @@ CudaRenderer::~CudaRenderer() {
         cudaFree(cudaDeviceRadius);
         cudaFree(cudaDeviceImageData);
     }
+
+    freeBinningBuffers();
 }
 
 const Image*
@@ -648,7 +917,33 @@ CudaRenderer::setup() {
 
     cudaMemcpyToSymbol(cuConstColorRamp, lookupTable, sizeof(float) * 3 * COLOR_MAP_SIZE);
 
+    // ---- binning buffers (only needed when the binned path will be used).
+    // Allocated here so that no cudaMalloc happens inside the timed render()
+    // unless a frame needs more pairs than the current capacity.
+    if (numCircles >= BIN_MIN_CIRCLES) {
+        cudaCheckError(cudaMalloc(&gBinCount,  sizeof(u64) * (numCircles + 1)));
+        cudaCheckError(cudaMalloc(&gBinOffset, sizeof(u64) * (numCircles + 1)));
+        // kernel A never writes entry [numCircles]; it stays 0 so that the
+        // scan's last output gBinOffset[numCircles] is the total P
+        cudaCheckError(cudaMemset(gBinCount, 0, sizeof(u64) * (numCircles + 1)));
+
+        const int tilesX = (image->width  + TILE_DIM - 1) / TILE_DIM;
+        const int tilesY = (image->height + TILE_DIM - 1) / TILE_DIM;
+        ensureTileCapacity(tilesX * tilesY);
+        ensurePairCapacity(INITIAL_PAIR_CAPACITY);
+
+        // pre-size CUB temp storage for the scan and for a full-capacity sort
+        size_t scanBytes = 0, sortBytes = 0;
+        cudaCheckError(cub::DeviceScan::ExclusiveSum(
+            NULL, scanBytes, gBinCount, gBinOffset, numCircles + 1));
+        cudaCheckError(cub::DeviceRadixSort::SortPairs(
+            NULL, sortBytes, gKeysIn, gKeysOut, gValsIn, gValsOut,
+            static_cast<int>(gPairCap), 0, static_cast<int>(sizeof(uint) * 8),
+            (cudaStream_t)0));
+        ensureTempCapacity(scanBytes > sortBytes ? scanBytes : sortBytes);
+    }
 }
+
 
 // allocOutputImage --
 //
@@ -706,19 +1001,95 @@ CudaRenderer::advanceAnimation() {
     cudaDeviceSynchronize();
 }
 
+
 void
 CudaRenderer::render() {
 
     // one 16x16 thread block per 16x16 pixel tile, one thread per pixel
+    const int tilesX = (image->width  + TILE_DIM - 1) / TILE_DIM;
+    const int tilesY = (image->height + TILE_DIM - 1) / TILE_DIM;
+    const int numTiles = tilesX * tilesY;
     dim3 blockDim(TILE_DIM, TILE_DIM, 1);
-    dim3 gridDim(
-        (image->width  + TILE_DIM - 1) / TILE_DIM,
-        (image->height + TILE_DIM - 1) / TILE_DIM);
+    dim3 gridDim(tilesX, tilesY);
 
-    if (sceneName == SNOWFLAKES || sceneName == SNOWFLAKES_SINGLE_FRAME) {
-        kernelRenderPixels<true><<<gridDim, blockDim>>>();
+    const bool snow = (sceneName == SNOWFLAKES || sceneName == SNOWFLAKES_SINGLE_FRAME);
+
+    // ---------------- small scenes: original unbinned renderer -------------
+    if (numCircles < BIN_MIN_CIRCLES || gBinCount == NULL) {
+        if (snow) {
+            kernelRenderPixels<true,  false><<<gridDim, blockDim>>>(NULL, NULL, NULL);
+        } else {
+            kernelRenderPixels<false, false><<<gridDim, blockDim>>>(NULL, NULL, NULL);
+        }
+        cudaCheckError(cudaGetLastError());
+        cudaCheckError(cudaDeviceSynchronize());
+        return;
+    }
+
+    // ---------------- binning pre-pass --------------------------------------
+    // (all launches go to the default stream, so each step sees the results
+    //  of the previous one without explicit synchronisation)
+    ensureTileCapacity(numTiles);   // no-op unless the image grew after setup
+
+    const int threads = 256;
+    const int circleBlocks = (numCircles + threads - 1) / threads;
+
+    // A: per-circle tile counts
+    kernelBinCount<<<circleBlocks, threads>>>(gBinCount);
+    cudaCheckError(cudaGetLastError());
+
+    // S: exclusive scan over numCircles+1 entries -> gBinOffset[N] = P
+    size_t scanBytes = 0;
+    cudaCheckError(cub::DeviceScan::ExclusiveSum(
+        NULL, scanBytes, gBinCount, gBinOffset, numCircles + 1));
+    ensureTempCapacity(scanBytes);
+    cudaCheckError(cub::DeviceScan::ExclusiveSum(
+        gTemp, scanBytes, gBinCount, gBinOffset, numCircles + 1));
+
+    // read back the total number of (tile, circle) pairs (synchronises)
+    u64 totalPairs = 0;
+    cudaCheckError(cudaMemcpy(&totalPairs, gBinOffset + numCircles, sizeof(u64),
+                              cudaMemcpyDeviceToHost));
+    if (totalPairs > static_cast<u64>(INT_MAX)) {
+        fprintf(stderr, "binning: %llu pairs exceeds supported maximum\n", totalPairs);
+        exit(1);
+    }
+    const int P = static_cast<int>(totalPairs);
+
+    // every tile starts with the empty range [0, 0)
+    cudaCheckError(cudaMemset(gTileStart, 0, sizeof(uint) * numTiles));
+    cudaCheckError(cudaMemset(gTileEnd,   0, sizeof(uint) * numTiles));
+
+    if (P > 0) {
+        ensurePairCapacity(static_cast<size_t>(P));   // grows only if needed
+
+        // B: write pairs in circle-major order
+        kernelBinWrite<<<circleBlocks, threads>>>(gBinOffset, gKeysIn, gValsIn, tilesX);
+        cudaCheckError(cudaGetLastError());
+
+        // R: stable radix sort on the tile key, only the bits that can be set
+        int endBit = 1;
+        while ((1 << endBit) < numTiles) endBit++;
+        size_t sortBytes = 0;
+        cudaCheckError(cub::DeviceRadixSort::SortPairs(
+            NULL, sortBytes, gKeysIn, gKeysOut, gValsIn, gValsOut,
+            P, 0, endBit, (cudaStream_t)0));
+        ensureTempCapacity(sortBytes);
+        cudaCheckError(cub::DeviceRadixSort::SortPairs(
+            gTemp, sortBytes, gKeysIn, gKeysOut, gValsIn, gValsOut,
+            P, 0, endBit, (cudaStream_t)0));
+
+        // C: per-tile [start, end) ranges into the sorted arrays
+        kernelTileRanges<<<(P + threads - 1) / threads, threads>>>(
+            gKeysOut, P, gTileStart, gTileEnd);
+        cudaCheckError(cudaGetLastError());
+    }
+
+    // ---------------- shading ----------------------------------------------
+    if (snow) {
+        kernelRenderPixels<true,  true><<<gridDim, blockDim>>>(gTileStart, gTileEnd, gValsOut);
     } else {
-        kernelRenderPixels<false><<<gridDim, blockDim>>>();
+        kernelRenderPixels<false, true><<<gridDim, blockDim>>>(gTileStart, gTileEnd, gValsOut);
     }
     cudaCheckError(cudaGetLastError());
     cudaCheckError(cudaDeviceSynchronize());
